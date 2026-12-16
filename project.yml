@@ -1,0 +1,76 @@
+name: MacRemote
+options:
+  deploymentTarget:
+    macOS: '14.0'
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: '5.0'
+    MACOSX_DEPLOYMENT_TARGET: '14.0'
+    ARCHS: arm64
+targets:
+  MacRemoteCore:
+    configFiles:
+      Debug: Config/Base.xcconfig
+      Release: Config/Base.xcconfig
+    type: framework
+    platform: macOS
+    sources: [Sources/MacRemoteCore]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.mtkg.macRemote.core
+        GENERATE_INFOPLIST_FILE: YES
+  MacRemote:
+    configFiles:
+      Debug: Config/Base.xcconfig
+      Release: Config/Base.xcconfig
+    type: application
+    platform: macOS
+    sources: [Sources/MacRemote]
+    dependencies:
+      - target: MacRemoteCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.mtkg.macRemote
+        GENERATE_INFOPLIST_FILE: YES
+  mrprobe:
+    configFiles:
+      Debug: Config/Base.xcconfig
+      Release: Config/Base.xcconfig
+    type: tool
+    platform: macOS
+    sources: [Sources/mrprobe]
+    dependencies:
+      - target: MacRemoteCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.mtkg.macRemote.mrprobe
+        LD_RUNPATH_SEARCH_PATHS: ["@executable_path", "@executable_path/../Frameworks"]
+  MacRemoteCoreTests:
+    configFiles:
+      Debug: Config/Base.xcconfig
+      Release: Config/Base.xcconfig
+    type: bundle.unit-test
+    platform: macOS
+    sources: [Tests/MacRemoteCoreTests]
+    dependencies:
+      - target: MacRemoteCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.mtkg.macRemote.tests
+        GENERATE_INFOPLIST_FILE: YES
+schemes:
+  MacRemote:
+    build:
+      targets:
+        MacRemote: all
+  mrprobe:
+    build:
+      targets:
+        mrprobe: all
+  MacRemoteCoreTests:
+    build:
+      targets:
+        MacRemoteCoreTests: [test]
+    test:
+      targets: [MacRemoteCoreTests]

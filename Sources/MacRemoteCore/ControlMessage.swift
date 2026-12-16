@@ -1,0 +1,101 @@
+import Foundation
+
+/// Authenticated control packets exchanged over the control channel.
+public enum ControlMessage: Equatable {
+
+  /// Confirms that the peer derived the matching record keys.
+  case confirm
+
+  /// Approves the displayed SAS.
+  case approve
+
+  /// Rejects the displayed SAS.
+  case reject
+
+  /// Reports whether this side has the remote static key stored.
+  case peerState(Bool)
+
+  /// Starts one measured round trip.
+  case ping(UInt64)
+
+  /// Completes a measured round trip.
+  case pong(UInt64)
+
+  /// Closes the authenticated session with a reason.
+  case bye(String)
+
+  /// Ends a video throughput measurement interval.
+  case throughputEnd
+
+  /// Returns the number of video payload bytes received.
+  case throughputBytes(UInt64)
+
+  /// Encodes a control packet as its type byte followed by its payload.
+  public var encoded: Data {
+    var data: Data
+    switch self {
+    case .confirm:
+      data = Data([0])
+    case .approve:
+      data = Data([1])
+    case .reject:
+      data = Data([2])
+    case .ping(let value):
+      data = Data([3])
+      data.appendUInt64(value)
+    case .pong(let value):
+      data = Data([4])
+      data.appendUInt64(value)
+    case .bye(let reason):
+      data = Data([5])
+      data.append(Data(reason.utf8))
+    case .peerState(let paired):
+      data = Data([6, paired ? 1 : 0])
+    case .throughputEnd:
+      data = Data([7])
+    case .throughputBytes(let count):
+      data = Data([8])
+      data.appendUInt64(count)
+    }
+    return data
+  }
+
+  /// Decodes a control packet and rejects malformed payload lengths or types.
+  public static func decode(_ data: Data) throws -> ControlMessage {
+    let bytes = Array(data)
+    guard let type = bytes.first else {
+      throw RemoteError.invalidRecord
+    }
+    switch type {
+    case 0 where bytes.count == 1:
+      return .confirm
+    case 1 where bytes.count == 1:
+      return .approve
+    case 2 where bytes.count == 1:
+      return .reject
+    case 3 where bytes.count == 9:
+      return .ping(readUInt64(bytes, at: 1))
+    case 4 where bytes.count == 9:
+      return .pong(readUInt64(bytes, at: 1))
+    case 5:
+      guard let reason = String(bytes: bytes.dropFirst(), encoding: .utf8) else {
+        throw RemoteError.invalidRecord
+      }
+      return .bye(reason)
+    case 6 where bytes.count == 2 && bytes[1] == 0:
+      return .peerState(false)
+    case 6 where bytes.count == 2 && bytes[1] == 1:
+      return .peerState(true)
+    case 7 where bytes.count == 1:
+      return .throughputEnd
+    case 8 where bytes.count == 9:
+      return .throughputBytes(readUInt64(bytes, at: 1))
+    default:
+      throw RemoteError.invalidRecord
+    }
+  }
+}
+
+private func readUInt64(_ bytes: [UInt8], at offset: Int) -> UInt64 {
+  bytes[offset..<offset + 8].reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+}
