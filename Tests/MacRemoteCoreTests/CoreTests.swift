@@ -5,7 +5,166 @@ import XCTest
 
 @testable import MacRemoteCore
 
-final class CoreTests: XCTestCase {
+class MemoryStoreTestCase: XCTestCase {
+  override func setUp() {
+    super.setUp()
+    KeychainAccessAudit.reset()
+    IdentityStoreProvider.installTestStore(MemoryIdentityStore.shared)
+    XCTAssertTrue(IdentityStoreProvider.current is MemoryIdentityStore)
+  }
+
+  override func tearDown() {
+    XCTAssertEqual(KeychainAccessAudit.attemptedCalls, 0)
+    super.tearDown()
+  }
+}
+
+final class CoreTests: MemoryStoreTestCase {
+
+  func testDisplayRequestAndNoticeRoundTrip() throws {
+    let request = try DisplayRequest(width: 3024, height: 1964, scale: 2, refreshRate: 60)
+    XCTAssertEqual(
+      try ControlMessage.decode(ControlMessage.displayRequest(request).encoded),
+      .displayRequest(request))
+    XCTAssertEqual(
+      try ControlMessage.decode(ControlMessage.notice("fallback理由").encoded),
+      .notice("fallback理由"))
+    let longNotice = String(repeating: "é", count: 600)
+    guard
+      case .notice(let boundedNotice) = try ControlMessage.decode(
+        ControlMessage.notice(longNotice).encoded)
+    else { return XCTFail("notice did not decode") }
+    XCTAssertLessThanOrEqual(boundedNotice.utf8.count, 1024)
+    XCTAssertThrowsError(try ControlMessage.decode(Data([13] + Array(repeating: 65, count: 1025))))
+  }
+
+  func testDisplayRequestRejectsOutOfRangeValues() {
+    XCTAssertThrowsError(try DisplayRequest(width: 0, height: 1, scale: 1, refreshRate: 60))
+    XCTAssertThrowsError(try DisplayRequest(width: 16385, height: 1, scale: 1, refreshRate: 60))
+    XCTAssertThrowsError(try DisplayRequest(width: 1, height: 16385, scale: 1, refreshRate: 60))
+    XCTAssertThrowsError(try DisplayRequest(width: 1, height: 1, scale: 3, refreshRate: 60))
+    XCTAssertThrowsError(try DisplayRequest(width: 1, height: 1, scale: 1, refreshRate: 0))
+    XCTAssertThrowsError(try DisplayRequest(width: 1, height: 1, scale: 1, refreshRate: 241))
+    XCTAssertThrowsError(try DisplayRequest(width: 1, height: 2, scale: 2, refreshRate: 60))
+    XCTAssertThrowsError(try DisplayRequest(width: 4, height: 3, scale: 2, refreshRate: 60))
+  }
+
+  func testTestHostDetectionUsesOnlyXCTestEnvironment() {
+    XCTAssertFalse(IdentityStoreProvider.isTestHost(environment: [:]))
+    XCTAssertTrue(
+      IdentityStoreProvider.isTestHost(
+        environment: ["XCTestConfigurationFilePath": "/tmp/test.xctest"]))
+    XCTAssertTrue(
+      IdentityStoreProvider.isTestHost(environment: ["XCTestBundlePath": "/tmp/test.xctest"]))
+  }
+
+  func testDisplayListAndSelectionControlRoundTrip() throws {
+    let displays = try DisplayList(
+      displays: [
+        DisplayDescriptor(
+          id: 17, pixelWidth: 3024, pixelHeight: 1964, isMain: true, name: "Main Display"),
+        DisplayDescriptor(
+          id: 29, pixelWidth: 1920, pixelHeight: 1080, isMain: false, name: "外部画面"),
+      ])
+    XCTAssertEqual(
+      try ControlMessage.decode(ControlMessage.displayList(displays).encoded),
+      .displayList(displays))
+    XCTAssertEqual(
+      try ControlMessage.decode(
+        ControlMessage.selectDisplay(.physical(displayID: 29)).encoded),
+      .selectDisplay(.physical(displayID: 29)))
+    XCTAssertEqual(
+      try ControlMessage.decode(ControlMessage.selectDisplay(.virtual).encoded),
+      .selectDisplay(.virtual))
+  }
+
+  func testDisplayListRejectsInvalidCountsNamesAndFields() throws {
+    let display = try DisplayDescriptor(
+      id: 1, pixelWidth: 1920, pixelHeight: 1080, isMain: true, name: "Built-in")
+    XCTAssertThrowsError(
+      try DisplayDescriptor(
+        id: 0, pixelWidth: 1920, pixelHeight: 1080, isMain: true, name: "Built-in"))
+    XCTAssertThrowsError(
+      try DisplayDescriptor(
+        id: 1, pixelWidth: 0, pixelHeight: 1080, isMain: true, name: "Built-in"))
+    XCTAssertThrowsError(
+      try DisplayDescriptor(
+        id: 1, pixelWidth: 1920, pixelHeight: 1080, isMain: true,
+        name: String(repeating: "x", count: 65)))
+    XCTAssertThrowsError(try DisplayList(displays: []))
+    XCTAssertThrowsError(try DisplayList(displays: [display, display]))
+    let tooMany = try (1...17).map {
+      try DisplayDescriptor(
+        id: UInt32($0), pixelWidth: 1920, pixelHeight: 1080,
+        isMain: $0 == 1, name: "Screen \($0)")
+    }
+    XCTAssertThrowsError(try DisplayList(displays: tooMany))
+    XCTAssertThrowsError(try ControlMessage.decode(Data([14, 1, 0])))
+    XCTAssertThrowsError(try ControlMessage.decode(Data([15, 0, 0, 0, 0, 0])))
+    XCTAssertThrowsError(try ControlMessage.decode(Data([15, 1, 0, 0, 0, 1])))
+  }
+
+  func testDisplaySelectionResolverUsesMainRestoresPreferenceAndFallsBack() throws {
+    let list = try DisplayList(
+      displays: [
+        DisplayDescriptor(
+          id: 10, pixelWidth: 3024, pixelHeight: 1964, isMain: true, name: "Built-in"),
+        DisplayDescriptor(
+          id: 20, pixelWidth: 1920, pixelHeight: 1080, isMain: false, name: "Office"),
+      ])
+    XCTAssertEqual(
+      DisplaySelectionResolver.initial(from: list, previous: nil), .physical(displayID: 10))
+    XCTAssertEqual(
+      DisplaySelectionResolver.initial(
+        from: list, previous: .physical(name: "Office", pixelWidth: 1920, pixelHeight: 1080)),
+      .physical(displayID: 20))
+    XCTAssertEqual(
+      DisplaySelectionResolver.initial(from: list, previous: .virtual), .virtual)
+    XCTAssertEqual(
+      DisplaySelectionResolver.valid(.physical(displayID: 99), in: list), .physical(displayID: 10))
+  }
+
+  func testDisplaySelectionStateKeepsLatestChoiceAndFallsBackWhenRemoved() throws {
+    let screens = try DisplayList(
+      displays: [
+        DisplayDescriptor(
+          id: 10, pixelWidth: 3024, pixelHeight: 1964, isMain: true, name: "Built-in"),
+        DisplayDescriptor(
+          id: 20, pixelWidth: 1920, pixelHeight: 1080, isMain: false, name: "Office"),
+      ])
+    var state = DisplaySelectionState()
+    let first = state.choose(.virtual, from: screens)
+    let revision = state.revision
+    let latest = state.choose(.physical(displayID: 20), from: screens)
+    XCTAssertEqual(first, .virtual)
+    XCTAssertEqual(latest, .physical(displayID: 20))
+    XCTAssertFalse(state.accepts(revision: revision))
+    XCTAssertFalse(state.requiresVirtualDisplay)
+
+    let remaining = try DisplayList(displays: [screens.displays[0]])
+    XCTAssertEqual(state.updateDisplays(remaining), .physical(displayID: 10))
+    XCTAssertEqual(state.selection, .physical(displayID: 10))
+  }
+
+  func testDisplaySelectionStateTracksVirtualPhysicalTransitions() throws {
+    let screens = try DisplayList(
+      displays: [
+        DisplayDescriptor(
+          id: 10, pixelWidth: 3024, pixelHeight: 1964, isMain: true, name: "Built-in")
+      ])
+    var state = DisplaySelectionState(selection: .physical(displayID: 10))
+    XCTAssertFalse(state.requiresVirtualDisplay)
+    let toVirtual = state.transition(to: .virtual, in: screens)
+    XCTAssertTrue(toVirtual.createsVirtualDisplay)
+    XCTAssertFalse(toVirtual.destroysVirtualDisplay)
+    _ = state.choose(.virtual, from: screens)
+    XCTAssertTrue(state.requiresVirtualDisplay)
+    let toPhysical = state.transition(to: .physical(displayID: 10), in: screens)
+    XCTAssertFalse(toPhysical.createsVirtualDisplay)
+    XCTAssertTrue(toPhysical.destroysVirtualDisplay)
+    _ = state.choose(.physical(displayID: 10), from: screens)
+    XCTAssertFalse(state.requiresVirtualDisplay)
+  }
 
   func testVideoStreamControlAndFragmentRoundTrip() throws {
     let start = try StreamStart(width: 129, height: 65, compression: .lz4)
@@ -1112,8 +1271,8 @@ final class CoreTests: XCTestCase {
     let serviceA = "com.mtkg.macRemote.tests.a.\(UUID().uuidString)"
     let serviceB = "com.mtkg.macRemote.tests.b.\(UUID().uuidString)"
     defer {
-      try? IdentityStore.delete(service: serviceA)
-      try? IdentityStore.delete(service: serviceB)
+      try? IdentityStoreProvider.current.delete(service: serviceA)
+      try? IdentityStoreProvider.current.delete(service: serviceB)
     }
     let done = expectation(description: "secondary approves")
     var secondarySAS = ""
@@ -1133,8 +1292,8 @@ final class CoreTests: XCTestCase {
       socket: a, identity: ia, role: "main", approve: { _ in true }, service: serviceA)
     wait(for: [done], timeout: 4)
     XCTAssertEqual(sas, secondarySAS)
-    let savedA = try XCTUnwrap(IdentityStore.load(service: serviceA))
-    let savedB = try XCTUnwrap(IdentityStore.load(service: serviceB))
+    let savedA = try XCTUnwrap(IdentityStoreProvider.current.load(service: serviceA))
+    let savedB = try XCTUnwrap(IdentityStoreProvider.current.load(service: serviceB))
     XCTAssertEqual(
       try JSONDecoder().decode([PairedPeer].self, from: savedA).first?.key, ib.publicKey)
     XCTAssertEqual(
@@ -1185,15 +1344,17 @@ final class CoreTests: XCTestCase {
     let mainService = "com.mtkg.macRemote.tests.main.\(UUID().uuidString)"
     let secondaryService = "com.mtkg.macRemote.tests.secondary.\(UUID().uuidString)"
     defer {
-      try? IdentityStore.delete(service: mainService)
-      try? IdentityStore.delete(service: secondaryService)
+      try? IdentityStoreProvider.current.delete(service: mainService)
+      try? IdentityStoreProvider.current.delete(service: secondaryService)
     }
     let stalePeer = PairedPeer(
       key: secondaryIdentity.publicKey, role: "secondary", name: "Secondary")
     let mainPeer = PairedPeer(
       key: mainIdentity.publicKey, role: "main", name: "Main")
-    try IdentityStore.save(try JSONEncoder().encode([stalePeer]), service: mainService)
-    try IdentityStore.save(try JSONEncoder().encode([mainPeer]), service: secondaryService)
+    try IdentityStoreProvider.current.save(
+      try JSONEncoder().encode([stalePeer]), service: mainService)
+    try IdentityStoreProvider.current.save(
+      try JSONEncoder().encode([mainPeer]), service: secondaryService)
     try Pairing.forget(service: secondaryService)
 
     let callbackLock = NSLock()
@@ -1234,7 +1395,8 @@ final class CoreTests: XCTestCase {
     XCTAssertEqual(secondaryApprovalCount, 1)
     XCTAssertEqual(
       try JSONDecoder().decode(
-        [PairedPeer].self, from: XCTUnwrap(IdentityStore.load(service: secondaryService))
+        [PairedPeer].self,
+        from: XCTUnwrap(IdentityStoreProvider.current.load(service: secondaryService))
       ).first?.key,
       mainIdentity.publicKey)
     mainSocket.close()
@@ -1302,15 +1464,15 @@ final class CoreTests: XCTestCase {
     let mainService = "com.mtkg.macRemote.tests.paired.main.\(UUID().uuidString)"
     let secondaryService = "com.mtkg.macRemote.tests.paired.secondary.\(UUID().uuidString)"
     defer {
-      try? IdentityStore.delete(service: mainService)
-      try? IdentityStore.delete(service: secondaryService)
+      try? IdentityStoreProvider.current.delete(service: mainService)
+      try? IdentityStoreProvider.current.delete(service: secondaryService)
     }
-    try IdentityStore.save(
+    try IdentityStoreProvider.current.save(
       try JSONEncoder().encode([
         PairedPeer(key: secondaryIdentity.publicKey, role: "secondary", name: "Secondary")
       ]),
       service: mainService)
-    try IdentityStore.save(
+    try IdentityStoreProvider.current.save(
       try JSONEncoder().encode([
         PairedPeer(key: mainIdentity.publicKey, role: "main", name: "Main")
       ]),
@@ -1356,8 +1518,8 @@ final class CoreTests: XCTestCase {
     let mainService = "com.mtkg.macRemote.tests.reject.main.\(UUID().uuidString)"
     let secondaryService = "com.mtkg.macRemote.tests.reject.secondary.\(UUID().uuidString)"
     defer {
-      try? IdentityStore.delete(service: mainService)
-      try? IdentityStore.delete(service: secondaryService)
+      try? IdentityStoreProvider.current.delete(service: mainService)
+      try? IdentityStoreProvider.current.delete(service: secondaryService)
     }
     let finished = expectation(description: "secondary rejects")
     DispatchQueue.global().async {
@@ -1381,8 +1543,8 @@ final class CoreTests: XCTestCase {
         approve: { _ in false },
         service: mainService))
     wait(for: [finished], timeout: 3)
-    XCTAssertNil(try IdentityStore.load(service: mainService))
-    XCTAssertNil(try IdentityStore.load(service: secondaryService))
+    XCTAssertNil(try IdentityStoreProvider.current.load(service: mainService))
+    XCTAssertNil(try IdentityStoreProvider.current.load(service: secondaryService))
 
     var asymmetricDescriptors = [Int32](repeating: -1, count: 2)
     XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &asymmetricDescriptors), 0)
@@ -1400,8 +1562,8 @@ final class CoreTests: XCTestCase {
     let approvingService = "com.mtkg.macRemote.tests.reject.approving.\(UUID().uuidString)"
     let rejectingService = "com.mtkg.macRemote.tests.reject.rejecting.\(UUID().uuidString)"
     defer {
-      try? IdentityStore.delete(service: approvingService)
-      try? IdentityStore.delete(service: rejectingService)
+      try? IdentityStoreProvider.current.delete(service: approvingService)
+      try? IdentityStoreProvider.current.delete(service: rejectingService)
       approvingSocket.close()
       rejectingSocket.close()
     }
@@ -1430,8 +1592,8 @@ final class CoreTests: XCTestCase {
       XCTAssertEqual(error as? RemoteError, .authenticationFailed)
     }
     wait(for: [asymmetricFinished], timeout: 3)
-    XCTAssertNil(try IdentityStore.load(service: approvingService))
-    XCTAssertNil(try IdentityStore.load(service: rejectingService))
+    XCTAssertNil(try IdentityStoreProvider.current.load(service: approvingService))
+    XCTAssertNil(try IdentityStoreProvider.current.load(service: rejectingService))
   }
 
   func testPairingRejectsStaticKeySubstitutionOnSocketpair() throws {
@@ -1443,7 +1605,7 @@ final class CoreTests: XCTestCase {
     let remoteIdentity = HandshakeIdentity()
     let substituteIdentity = HandshakeIdentity()
     let service = "com.mtkg.macRemote.tests.substitute.\(UUID().uuidString)"
-    defer { try? IdentityStore.delete(service: service) }
+    defer { try? IdentityStoreProvider.current.delete(service: service) }
     let forgedHelloSent = expectation(description: "forged confirm sent")
     DispatchQueue.global().async {
       do {
@@ -1476,7 +1638,7 @@ final class CoreTests: XCTestCase {
         approve: { _ in true },
         service: service))
     wait(for: [forgedHelloSent], timeout: 3)
-    XCTAssertNil(try IdentityStore.load(service: service))
+    XCTAssertNil(try IdentityStoreProvider.current.load(service: service))
     forgedSocket.close()
   }
 
@@ -1612,13 +1774,13 @@ final class CoreTests: XCTestCase {
     XCTAssertEqual(s.p95, 100)
   }
 
-  func testKeychainRoundTripDeleteWithIsolatedService() throws {
+  func testMemoryIdentityStoreRoundTripAndDelete() throws {
     let service = "com.mtkg.macRemote.tests.\(UUID().uuidString)"
-    defer { try? IdentityStore.delete(service: service) }
+    defer { try? IdentityStoreProvider.current.delete(service: service) }
     let value = Data("secret".utf8)
-    try IdentityStore.save(value, service: service)
-    XCTAssertEqual(try IdentityStore.load(service: service), value)
-    try IdentityStore.delete(service: service)
-    XCTAssertNil(try IdentityStore.load(service: service))
+    try IdentityStoreProvider.current.save(value, service: service)
+    XCTAssertEqual(try IdentityStoreProvider.current.load(service: service), value)
+    try IdentityStoreProvider.current.delete(service: service)
+    XCTAssertNil(try IdentityStoreProvider.current.load(service: service))
   }
 }

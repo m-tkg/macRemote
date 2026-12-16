@@ -1,9 +1,127 @@
+import CoreGraphics
 import CryptoKit
 import Darwin
 import Foundation
 import MacRemoteCore
+import MacRemoteVirtualDisplay
 
 private let identityService = "com.mtkg.macRemote.identity"
+private let identityStore = IdentityStoreProvider.current
+private final class SignalState {
+  private let lock = NSLock()
+  private let semaphore = DispatchSemaphore(value: 0)
+  private var signaled = false
+
+  var isSignaled: Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return signaled
+  }
+
+  func markSignaled() {
+    lock.lock()
+    signaled = true
+    lock.unlock()
+    semaphore.signal()
+  }
+
+  func wait(until deadline: Date) -> Bool {
+    while Date() < deadline {
+      if semaphore.wait(timeout: .now() + 0.1) == .success { return true }
+    }
+    return false
+  }
+}
+
+private final class SignalWaiter {
+  private let state = SignalState()
+  private var sources: [DispatchSourceSignal] = []
+
+  init(signals: [Int32]) {
+    let state = self.state
+    sources = signals.map { signalNumber in
+      signal(signalNumber, SIG_IGN)
+      let source = DispatchSource.makeSignalSource(signal: signalNumber, queue: .global())
+      source.setEventHandler { state.markSignaled() }
+      source.resume()
+      return source
+    }
+  }
+
+  deinit {
+    for source in sources { source.cancel() }
+  }
+
+  func waitForSignal(until deadline: Date) -> Bool {
+    state.wait(until: deadline)
+  }
+
+  var isSignaled: Bool { state.isSignaled }
+}
+
+private func printDisplayInfo(_ stage: String, displayID: CGDirectDisplayID) {
+  let bounds = CGDisplayBounds(displayID)
+  print(
+    "\(stage): id=\(displayID) origin=(\(Int(bounds.origin.x)),\(Int(bounds.origin.y))) "
+      + "size=\(Int(bounds.width))x\(Int(bounds.height)) "
+      + "pixels=\(CGDisplayPixelsWide(displayID))x\(CGDisplayPixelsHigh(displayID))")
+}
+
+private func runVirtualDisplay(_ arguments: [String]) throws {
+  guard arguments.count == 4, let width = UInt32(arguments[0]),
+    let height = UInt32(arguments[1]), let scale = UInt8(arguments[2]),
+    let refresh = UInt16(arguments[3])
+  else { throw RemoteError.invalidRecord }
+  let request = try DisplayRequest(width: width, height: height, scale: scale, refreshRate: refresh)
+  let signalWaiter = SignalWaiter(signals: [SIGINT, SIGTERM])
+  let originalMain = CGMainDisplayID()
+  var activeDisplay: VirtualDisplay?
+  var virtualDisplayID: CGDirectDisplayID?
+  defer {
+    if let virtualDisplayID {
+      printDisplayInfo("destroying", displayID: virtualDisplayID)
+      activeDisplay?.destroy()
+    }
+    activeDisplay = nil
+    if let virtualDisplayID {
+      printDisplayInfo("destroyed", displayID: virtualDisplayID)
+    }
+    printDisplayInfo("restored", displayID: originalMain)
+    if CGMainDisplayID() != originalMain {
+      fputs("failed to restore main display \(originalMain)\n", stderr)
+    }
+  }
+  activeDisplay = try VirtualDisplay(
+    request: request, onTermination: { print("virtual display termination handler ran") },
+    isCancelled: { signalWaiter.isSignaled })
+  guard let displayID = activeDisplay?.displayID else {
+    throw VirtualDisplayError.creationFailed
+  }
+  virtualDisplayID = displayID
+  printDisplayInfo("created", displayID: displayID)
+  let deadline = Date().addingTimeInterval(5)
+  var appeared = false
+  while Date() < deadline {
+    var count: UInt32 = 0
+    _ = CGGetActiveDisplayList(0, nil, &count)
+    var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+    if CGGetActiveDisplayList(count, &ids, &count) == .success,
+      ids.contains(displayID)
+    {
+      appeared = true
+      break
+    }
+    if signalWaiter.waitForSignal(until: Date().addingTimeInterval(0.1)) { return }
+  }
+  guard appeared else { throw VirtualDisplayError.activeDisplayTimeout }
+  printDisplayInfo("listed", displayID: displayID)
+  guard CGMainDisplayID() == displayID else {
+    throw VirtualDisplayError.mainDisplayNotSelected
+  }
+  printDisplayInfo("main", displayID: CGMainDisplayID())
+  let stop = Date().addingTimeInterval(5)
+  _ = signalWaiter.waitForSignal(until: stop)
+}
 
 private final class PeerNameCache {
   private let lock = NSLock()
@@ -23,12 +141,12 @@ private final class PeerNameCache {
 }
 
 private func loadIdentity() throws -> HandshakeIdentity {
-  if let bytes = try IdentityStore.load(service: identityService) {
+  if let bytes = try identityStore.load(service: identityService) {
     let privateKey = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: bytes)
     return HandshakeIdentity(privateKey: privateKey)
   }
   let identity = HandshakeIdentity()
-  try IdentityStore.save(identity.staticPrivate.rawRepresentation, service: identityService)
+  try identityStore.save(identity.staticPrivate.rawRepresentation, service: identityService)
   return identity
 }
 
@@ -91,7 +209,8 @@ private func runSecondaryConnection(
       identity: identity,
       role: "secondary",
       approve: approveSAS,
-      peerNameForKey: { peerNames.name(for: $0) })
+      peerNameForKey: { peerNames.name(for: $0) },
+      identityStore: identityStore)
     print("認証済み（SAS \(sas)）。Main からの計測を待っています")
     let reason = try connection.serveRequests()
     print(
@@ -213,7 +332,8 @@ private func runMain(interface: LinkInterface, arguments: [String]) throws {
     role: "main",
     approve: approveSAS,
     peerNameForKey: { $0 == expectedPeerKey ? peer.name : nil },
-    expectedPeerKey: expectedPeerKey)
+    expectedPeerKey: expectedPeerKey,
+    identityStore: identityStore)
   print("接続済み SAS \(sas)")
 
   if let index = arguments.firstIndex(of: "--throughput") {
@@ -254,7 +374,7 @@ private func measureThroughput(_ connection: RecordConnection, mebibytes: Int) t
 
 private func printUsage() {
   fputs(
-    "usage: mrprobe [--interface NAME] secondary | main [--peer NAME] [--throughput 1024] | forget\n",
+    "usage: mrprobe [--interface NAME] secondary | main [--peer NAME] [--throughput 1024] | forget | vdisplay WIDTH HEIGHT SCALE HZ\n",
     stderr)
 }
 
@@ -275,8 +395,10 @@ do {
     try interface.validate()
     try runMain(interface: interface, arguments: parsed.options)
   case "forget":
-    try Pairing.forget()
+    try Pairing.forget(identityStore: identityStore)
     print("ペアリングを削除しました")
+  case "vdisplay":
+    try runVirtualDisplay(parsed.options)
   default:
     printUsage()
     exit(2)

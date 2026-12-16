@@ -24,20 +24,22 @@ struct SessionSettings: Equatable {
 }
 
 final class AppSettings: ObservableObject {
+  private let defaults: UserDefaults
+
   @Published var role: DeviceRole {
-    didSet { UserDefaults.standard.set(role.rawValue, forKey: "role") }
+    didSet { defaults.set(role.rawValue, forKey: "role") }
   }
 
   @Published var interfaceName: String {
-    didSet { UserDefaults.standard.set(interfaceName, forKey: "interfaceName") }
+    didSet { defaults.set(interfaceName, forKey: "interfaceName") }
   }
 
   @Published var compression: TileCompression {
-    didSet { UserDefaults.standard.set(compression.rawValue, forKey: "compression") }
+    didSet { defaults.set(compression.rawValue, forKey: "compression") }
   }
 
   @Published var maximumInFlight: Int {
-    didSet { UserDefaults.standard.set(maximumInFlight, forKey: "maximumInFlight") }
+    didSet { defaults.set(maximumInFlight, forKey: "maximumInFlight") }
   }
 
   var snapshot: SessionSettings {
@@ -49,6 +51,7 @@ final class AppSettings: ObservableObject {
   }
 
   init(defaults: UserDefaults = .standard) {
+    self.defaults = defaults
     role = DeviceRole(rawValue: defaults.string(forKey: "role") ?? "main") ?? .main
     interfaceName = defaults.string(forKey: "interfaceName") ?? "bridge0"
     let rawCompression = defaults.integer(forKey: "compression")

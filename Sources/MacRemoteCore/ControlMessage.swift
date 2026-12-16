@@ -38,6 +38,10 @@ public enum ControlMessage: Equatable {
 
   /// Reports the sender's capture-to-acknowledgement interval.
   case videoStatistics(fpsMilli: UInt32, medianNanoseconds: UInt64, p95Nanoseconds: UInt64)
+  case displayRequest(DisplayRequest)
+  case notice(String)
+  case displayList(DisplayList)
+  case selectDisplay(DisplaySelection)
 
   /// Encodes a control packet as its type byte followed by its payload.
   public var encoded: Data {
@@ -76,6 +80,20 @@ public enum ControlMessage: Equatable {
       data.appendBE(fpsMilli)
       data.appendUInt64(medianNanoseconds)
       data.appendUInt64(p95Nanoseconds)
+    case .displayRequest(let request):
+      data = Data([12])
+      data.append(request.encoded)
+    case .notice(let message):
+      data = Data([13])
+      var bytes = Array(message.utf8.prefix(1024))
+      while String(bytes: bytes, encoding: .utf8) == nil { bytes.removeLast() }
+      data.append(contentsOf: bytes)
+    case .displayList(let list):
+      data = Data([14])
+      data.append(list.encoded)
+    case .selectDisplay(let selection):
+      data = Data([15])
+      data.append(selection.encoded)
     }
     return data
   }
@@ -119,6 +137,17 @@ public enum ControlMessage: Equatable {
         fpsMilli: readUInt32(bytes, at: 1),
         medianNanoseconds: readUInt64(bytes, at: 5),
         p95Nanoseconds: readUInt64(bytes, at: 13))
+    case 12:
+      return .displayRequest(try DisplayRequest.decode(Data(bytes.dropFirst())))
+    case 13 where bytes.count <= 1025:
+      guard let message = String(bytes: bytes.dropFirst(), encoding: .utf8) else {
+        throw RemoteError.invalidRecord
+      }
+      return .notice(message)
+    case 14:
+      return .displayList(try DisplayList.decode(Data(bytes.dropFirst())))
+    case 15:
+      return .selectDisplay(try DisplaySelection.decode(Data(bytes.dropFirst())))
     default:
       throw RemoteError.invalidRecord
     }

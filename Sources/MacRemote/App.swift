@@ -1,17 +1,52 @@
+import Darwin
+import Foundation
 import MacRemoteCore
 import SwiftUI
 
 @main
 struct MacRemoteApp: App {
-  @StateObject private var settings = AppSettings()
-  @StateObject private var model = RemoteSessionModel()
+  @StateObject private var settings: AppSettings
+  @StateObject private var model: RemoteSessionModel
+  private var terminationObserver: NSObjectProtocol?
+  private var signalSources: [DispatchSourceSignal] = []
+
+  init() {
+    let isTestHost = IdentityStoreProvider.isTestHost
+    let defaults =
+      isTestHost
+      ? UserDefaults(suiteName: "com.mtkg.macRemote.tests.\(UUID().uuidString)") ?? .standard
+      : .standard
+    _settings = StateObject(wrappedValue: AppSettings(defaults: defaults))
+    let model = RemoteSessionModel()
+    _model = StateObject(wrappedValue: model)
+    terminationObserver = NotificationCenter.default.addObserver(
+      forName: NSApplication.willTerminateNotification, object: nil, queue: nil
+    ) { _ in model.stop() }
+    if isTestHost {
+      signalSources = []
+    } else {
+      signalSources = [SIGTERM, SIGINT].map { signalNumber in
+        signal(signalNumber, SIG_IGN)
+        let source = DispatchSource.makeSignalSource(signal: signalNumber, queue: .main)
+        source.setEventHandler {
+          model.stop()
+          Darwin.exit(128 + signalNumber)
+        }
+        source.resume()
+        return source
+      }
+    }
+  }
 
   var body: some Scene {
     WindowGroup {
       MainWindow(settings: settings, model: model)
         .frame(minWidth: 780, minHeight: 540)
+        .onDisappear { model.stop() }
         .onAppear {
-          model.start(settings: settings.snapshot)
+          if !IdentityStoreProvider.isTestHost {
+            model.start(settings: settings.snapshot)
+          }
         }
         .onChange(of: settings.role) { _, _ in
           model.restart(settings: settings.snapshot)
@@ -190,6 +225,44 @@ private struct RemoteDisplay: View {
         .aspectRatio(model.aspectRatio, contentMode: .fit)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(.black)
+      if model.settings.role == .main {
+        VStack {
+          HStack {
+            Menu {
+              ForEach(model.availableDisplays) { display in
+                let selection = DisplaySelection.physical(displayID: display.id)
+                Button {
+                  model.selectDisplay(selection)
+                } label: {
+                  let title =
+                    "\(display.name) (\(display.pixelWidth)×\(display.pixelHeight))\(display.isMain ? " · Main" : "")"
+                  if model.selectedDisplay == selection {
+                    Label(title, systemImage: "checkmark")
+                  } else {
+                    Text(title)
+                  }
+                }
+              }
+              Divider()
+              Button {
+                model.selectDisplay(.virtual)
+              } label: {
+                if model.selectedDisplay == .virtual {
+                  Label("仮想ディスプレイ", systemImage: "checkmark")
+                } else {
+                  Text("仮想ディスプレイ")
+                }
+              }
+            } label: {
+              Label("表示画面", systemImage: "display")
+            }
+            .disabled(!model.connected || model.availableDisplays.isEmpty)
+            Spacer()
+          }
+          Spacer()
+        }
+        .padding(10)
+      }
       if model.overlayVisible {
         StatusOverlay(model: model)
           .padding(10)

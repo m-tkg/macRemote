@@ -26,9 +26,12 @@ targets:
       Release: Config/Base.xcconfig
     type: application
     platform: macOS
-    sources: [Sources/MacRemote]
+    sources:
+      - path: Sources/MacRemote
+        excludes: [VirtualDisplay]
     dependencies:
       - target: MacRemoteCore
+      - target: MacRemoteVirtualDisplay
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.mtkg.macRemote
@@ -36,6 +39,20 @@ targets:
         INFOPLIST_KEY_NSScreenCaptureUsageDescription: macRemote はSecondaryの画面をMainへ転送します。
         INFOPLIST_KEY_NSLocalNetworkUsageDescription: 同じネットワーク上のmacRemoteを検索して接続します。
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.utilities
+  MacRemoteVirtualDisplay:
+    configFiles:
+      Debug: Config/Base.xcconfig
+      Release: Config/Base.xcconfig
+    type: framework
+    platform: macOS
+    sources: [Sources/MacRemote/VirtualDisplay]
+    dependencies:
+      - target: MacRemoteCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.mtkg.macRemote.virtualdisplay
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_OBJC_BRIDGING_HEADER: Sources/MacRemote/VirtualDisplay/VirtualDisplay-Bridging-Header.h
   mrprobe:
     configFiles:
       Debug: Config/Base.xcconfig
@@ -45,6 +62,7 @@ targets:
     sources: [Sources/mrprobe]
     dependencies:
       - target: MacRemoteCore
+      - target: MacRemoteVirtualDisplay
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.mtkg.macRemote.mrprobe
@@ -59,6 +77,7 @@ targets:
     dependencies:
       - target: MacRemoteCore
       - target: MacRemote
+      - target: MacRemoteVirtualDisplay
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.mtkg.macRemote.tests

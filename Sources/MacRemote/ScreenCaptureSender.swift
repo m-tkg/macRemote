@@ -3,6 +3,7 @@ import CoreGraphics
 import CoreVideo
 import Foundation
 import MacRemoteCore
+import MacRemoteVirtualDisplay
 import OSLog
 import ScreenCaptureKit
 
@@ -27,11 +28,38 @@ final class ScreenCaptureSender: NSObject, SCStreamOutput, SCStreamDelegate {
     let captureTime: UInt64
   }
 
+  static func dirtyRectCandidates(_ rects: [CGRect]?, scale: CGFloat) -> [CGRect]? {
+    guard let rects, scale.isFinite, scale > 0 else { return nil }
+    var candidates: [CGRect] = []
+    for rect in rects {
+      guard rect.origin.x.isFinite, rect.origin.y.isFinite,
+        rect.width.isFinite, rect.height.isFinite,
+        rect.width > 0, rect.height > 0
+      else { return nil }
+      candidates.append(rect)
+      let scaled = CGRect(
+        x: rect.minX * scale, y: rect.minY * scale,
+        width: rect.width * scale, height: rect.height * scale)
+      if scaled != rect { candidates.append(scaled) }
+    }
+    return candidates
+  }
+
+  static func pixelDimension(
+    points: CGFloat, modePixels: Int?, requestedScale: CGFloat?
+  ) -> Int {
+    if let modePixels, modePixels > 0 { return modePixels }
+    return Int((points * (requestedScale ?? 1)).rounded())
+  }
+
   private let connection: RecordConnection
   private let compression: TileCompression
   private let maximumInFlight: Int
   private let onStatistics: (StatisticsSummary, Double) -> Void
   private let onFailure: (Error) -> Void
+  private let requestedDisplay: SCDisplay?
+  private let requestedDisplayScale: CGFloat?
+  private let requestedPixelSize: CGSize?
   private let sampleQueue = DispatchQueue(label: "com.mtkg.macRemote.capture.samples")
   private let processingQueue = DispatchQueue(label: "com.mtkg.macRemote.capture.encode")
   private let sendQueue = DispatchQueue(label: "com.mtkg.macRemote.capture.send")
@@ -59,12 +87,19 @@ final class ScreenCaptureSender: NSObject, SCStreamOutput, SCStreamDelegate {
   private var statistics = VideoStatistics()
   private var statisticsWindowStart: UInt64?
   private var started = false
+  private var startupTask: Task<Void, Never>?
+  private var stopWaiters: [DispatchSemaphore] = []
+  private var stopCleanupFinished = false
   private var captureScale: CGFloat = 1
 
   init(
     connection: RecordConnection,
     compression: TileCompression,
     maximumInFlight: Int,
+    requestedDisplay: SCDisplay? = nil,
+    requestedDisplayScale: CGFloat? = nil,
+    requestedPixelSize: CGSize? = nil,
+    initialFrameNumber: UInt32 = 0,
     onStatistics: @escaping (StatisticsSummary, Double) -> Void,
     onFailure: @escaping (Error) -> Void
   ) {
@@ -73,6 +108,10 @@ final class ScreenCaptureSender: NSObject, SCStreamOutput, SCStreamDelegate {
     self.maximumInFlight = min(3, max(1, maximumInFlight))
     self.onStatistics = onStatistics
     self.onFailure = onFailure
+    self.requestedDisplay = requestedDisplay
+    self.requestedDisplayScale = requestedDisplayScale
+    self.requestedPixelSize = requestedPixelSize
+    nextFrame = initialFrameNumber
     flow = FrameFlowController(maximumInFlight: maximumInFlight)
     super.init()
   }
@@ -84,21 +123,36 @@ final class ScreenCaptureSender: NSObject, SCStreamOutput, SCStreamDelegate {
       return
     }
     started = true
-    lock.unlock()
-    Task { [weak self] in
+    startupTask = Task { [weak self] in
       guard let self else { return }
       do {
-        let displayID = CGMainDisplayID()
-        let content = try await SCShareableContent.excludingDesktopWindows(
-          false, onScreenWindowsOnly: true)
-        guard let display = content.displays.first(where: { $0.displayID == displayID }) else {
-          throw RemoteError.invalidRecord
+        try Task.checkCancellation()
+        let displayID = requestedDisplay?.displayID ?? CGMainDisplayID()
+        let display: SCDisplay
+        if let requestedDisplay {
+          display = requestedDisplay
+        } else {
+          let content = try await SCShareableContent.excludingDesktopWindows(
+            false, onScreenWindowsOnly: true)
+          guard let found = content.displays.first(where: { $0.displayID == displayID }) else {
+            throw RemoteError.invalidRecord
+          }
+          display = found
         }
+        try Task.checkCancellation()
         let filter = SCContentFilter(display: display, excludingWindows: [])
         let configuration = SCStreamConfiguration()
         let mode = CGDisplayCopyDisplayMode(displayID)
-        let pixelWidth = mode?.pixelWidth ?? Int(display.width)
-        let pixelHeight = mode?.pixelHeight ?? Int(display.height)
+        let pixelWidth =
+          requestedPixelSize.map { Int($0.width) }
+          ?? Self.pixelDimension(
+            points: CGFloat(display.width), modePixels: mode?.pixelWidth,
+            requestedScale: requestedDisplayScale)
+        let pixelHeight =
+          requestedPixelSize.map { Int($0.height) }
+          ?? Self.pixelDimension(
+            points: CGFloat(display.height), modePixels: mode?.pixelHeight,
+            requestedScale: requestedDisplayScale)
         configuration.width = pixelWidth
         configuration.height = pixelHeight
         configuration.pixelFormat = kCVPixelFormatType_32BGRA
@@ -106,36 +160,65 @@ final class ScreenCaptureSender: NSObject, SCStreamOutput, SCStreamDelegate {
         configuration.showsCursor = true
         let reportedRefresh = mode?.refreshRate ?? 0
         let refresh = reportedRefresh > 0 ? reportedRefresh : 60
-        captureScale = CGFloat(pixelWidth) / max(CGFloat(display.width), 1)
+        setCaptureScale(CGFloat(pixelWidth) / max(CGFloat(display.width), 1))
         let timescale = max(1, Int32(refresh.rounded()))
         configuration.minimumFrameInterval = CMTime(value: 1, timescale: timescale)
         configuration.queueDepth = 5
+        let streamStart = try StreamStart(
+          width: UInt32(pixelWidth), height: UInt32(pixelHeight), compression: compression)
+        try sendQueue.sync {
+          try connection.send(.control, ControlMessage.streamStart(streamStart).encoded)
+        }
         self.logger.info(
           "capture minimumFrameInterval=\(configuration.minimumFrameInterval.seconds, privacy: .public)s queueDepth=\(configuration.queueDepth, privacy: .public) displayRefreshHz=\(refresh, privacy: .public) reportedRefreshHz=\(reportedRefresh, privacy: .public) pixelWidth=\(pixelWidth, privacy: .public) pixelHeight=\(pixelHeight, privacy: .public)"
         )
 
         let stream = SCStream(filter: filter, configuration: configuration, delegate: self)
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: sampleQueue)
-        lock.lock()
-        let shouldStart = !stopped
-        if shouldStart { self.stream = stream }
-        lock.unlock()
-        guard shouldStart else { return }
+        guard installStreamIfRunning(stream) else { return }
         self.startDiagnostics()
         try await stream.startCapture()
-        lock.lock()
-        let wasStopped = stopped
-        lock.unlock()
-        if wasStopped { try? await stream.stopCapture() }
+        if isStoppedSnapshot { try? await stream.stopCapture() }
       } catch {
-        onFailure(error)
+        if !isStoppedSnapshot { self.onFailure(error) }
       }
     }
+    lock.unlock()
   }
 
   func stop() {
+    stopCapture(waiter: nil)
+  }
+
+  func stopAndWait() {
+    let waiter = DispatchSemaphore(value: 0)
+    stopCapture(waiter: waiter)
+    waiter.wait()
+    processingQueue.sync {}
+    sendQueue.sync {}
+  }
+
+  var nextFrameNumber: UInt32 {
+    processingQueue.sync { nextFrame }
+  }
+
+  private func stopCapture(waiter: DispatchSemaphore?) {
     lock.lock()
+    if let waiter {
+      if stopCleanupFinished {
+        lock.unlock()
+        waiter.signal()
+        return
+      }
+      stopWaiters.append(waiter)
+    }
+    guard !stopped else {
+      lock.unlock()
+      return
+    }
     stopped = true
+    let startTask = startupTask
+    startupTask = nil
     diagnosticTimer?.cancel()
     diagnosticTimer = nil
     let activeStream = stream
@@ -144,10 +227,43 @@ final class ScreenCaptureSender: NSObject, SCStreamOutput, SCStreamDelegate {
     pendingFrame = nil
     lock.unlock()
     _ = pending
-    guard let activeStream else { return }
+    startTask?.cancel()
     Task {
-      try? await activeStream.stopCapture()
+      await startTask?.value
+      if let activeStream { try? await activeStream.stopCapture() }
+      self.lock.lock()
+      self.stopCleanupFinished = true
+      let waiters = self.stopWaiters
+      self.stopWaiters.removeAll()
+      self.lock.unlock()
+      for waiter in waiters { waiter.signal() }
     }
+  }
+
+  private func installStreamIfRunning(_ stream: SCStream) -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    guard !stopped else { return false }
+    self.stream = stream
+    return true
+  }
+
+  private var isStoppedSnapshot: Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return stopped
+  }
+
+  private func setCaptureScale(_ scale: CGFloat) {
+    lock.lock()
+    captureScale = scale
+    lock.unlock()
+  }
+
+  private var captureScaleSnapshot: CGFloat {
+    lock.lock()
+    defer { lock.unlock() }
+    return captureScale
   }
 
   func acknowledge(_ frame: UInt32) {
@@ -201,24 +317,11 @@ final class ScreenCaptureSender: NSObject, SCStreamOutput, SCStreamDelegate {
     guard status == .complete else {
       return
     }
-    let scaleFactor = (attachments?.first?[.scaleFactor] as? NSNumber)?.doubleValue ?? 1
-    let contentScale = (attachments?.first?[.contentScale] as? NSNumber)?.doubleValue ?? 1
     let dictionaries = attachments?.first?[.dirtyRects] as? [CFDictionary]
     let dirtyRects = dictionaries.flatMap { values -> [CGRect]? in
       let decoded = values.compactMap(CGRect.init(dictionaryRepresentation:))
       guard decoded.count == values.count else { return nil }
-      let scale = CGFloat(scaleFactor * contentScale)
-      guard scale.isFinite, scale > 0 else { return nil }
-      return decoded.map { rect in
-        let needsScale =
-          rect.maxX <= CGFloat(CVPixelBufferGetWidth(pixelBuffer)) / captureScale
-          && rect.maxY <= CGFloat(CVPixelBufferGetHeight(pixelBuffer)) / captureScale
-        return needsScale
-          ? CGRect(
-            x: rect.minX * scale, y: rect.minY * scale,
-            width: rect.width * scale, height: rect.height * scale)
-          : rect
-      }
+      return Self.dirtyRectCandidates(decoded, scale: captureScaleSnapshot)
     }
     let frame = CapturedFrame(
       pixelBuffer: pixelBuffer,
@@ -298,11 +401,6 @@ final class ScreenCaptureSender: NSObject, SCStreamOutput, SCStreamDelegate {
       {
         encoder = try TileEncoder(width: width, height: height, bytesPerRow: bytesPerRow)
         encoderStride = bytesPerRow
-        let start = try StreamStart(
-          width: UInt32(width), height: UInt32(height), compression: compression)
-        try sendQueue.sync {
-          try connection.send(.control, ControlMessage.streamStart(start).encoded)
-        }
       }
       encoder?.accumulateDirtyRects(frame.dirtyRects)
       let encodeStart = DispatchTime.now().uptimeNanoseconds
@@ -354,6 +452,10 @@ final class ScreenCaptureSender: NSObject, SCStreamOutput, SCStreamDelegate {
     timer.setEventHandler { [weak self] in
       guard let self else { return }
       self.lock.lock()
+      guard !self.stopped else {
+        self.lock.unlock()
+        return
+      }
       self.inFlightTotal += self.flow.inFlight.count
       self.inFlightSamples += 1
       self.diagnosticTicks += 1
@@ -383,9 +485,14 @@ final class ScreenCaptureSender: NSObject, SCStreamOutput, SCStreamDelegate {
       )
     }
     lock.lock()
+    guard !stopped else {
+      lock.unlock()
+      timer.cancel()
+      return
+    }
     diagnosticTimer = timer
-    lock.unlock()
     timer.resume()
+    lock.unlock()
   }
 
   private func mergeDirtyRects(_ old: [CGRect]?, _ new: [CGRect]?) -> [CGRect]? {

@@ -31,7 +31,8 @@ public enum Pairing {
     approve: (String) -> Bool,
     peerNameForKey: ((Data) -> String?)? = nil,
     expectedPeerKey: Data? = nil,
-    service: String = "com.mtkg.macRemote.peer"
+    service: String = "com.mtkg.macRemote.peer",
+    identityStore: IdentityStoreProtocol = IdentityStoreProvider.current
   ) throws -> (RecordConnection, String) {
     do {
       let (localHello, ephemeralPrivateKey) = try identity.makeHello()
@@ -57,7 +58,7 @@ public enum Pairing {
         throw RemoteError.authenticationFailed
       }
 
-      let storedPeers = try loadPeers(service: service)
+      let storedPeers = try loadPeers(service: service, identityStore: identityStore)
       let alreadyPaired = storedPeers.contains {
         $0.key == remoteHello.staticKey && $0.role != role
       }
@@ -83,7 +84,8 @@ public enum Pairing {
             role: role == "main" ? "secondary" : "main",
             name: peerName),
           replacing: storedPeers,
-          service: service)
+          service: service,
+          identityStore: identityStore)
       }
       return (connection, keys.sas)
     } catch {
@@ -93,24 +95,30 @@ public enum Pairing {
   }
 
   /// Removes all paired peers from the supplied service.
-  public static func forget(service: String = "com.mtkg.macRemote.peer") throws {
-    try IdentityStore.delete(service: service)
+  public static func forget(
+    service: String = "com.mtkg.macRemote.peer",
+    identityStore: IdentityStoreProtocol = IdentityStoreProvider.current
+  ) throws {
+    try identityStore.delete(service: service)
   }
 
-  private static func loadPeers(service: String) throws -> [PairedPeer] {
-    guard let data = try IdentityStore.load(service: service) else {
+  private static func loadPeers(
+    service: String, identityStore: IdentityStoreProtocol
+  ) throws -> [PairedPeer] {
+    guard let data = try identityStore.load(service: service) else {
       return []
     }
     return try JSONDecoder().decode([PairedPeer].self, from: data)
   }
 
   private static func savePeer(
-    _ peer: PairedPeer, replacing peers: [PairedPeer], service: String
+    _ peer: PairedPeer, replacing peers: [PairedPeer], service: String,
+    identityStore: IdentityStoreProtocol
   ) throws {
     var updated = peers
     updated.removeAll { $0.key == peer.key }
     updated.append(peer)
-    try IdentityStore.save(try JSONEncoder().encode(updated), service: service)
+    try identityStore.save(try JSONEncoder().encode(updated), service: service)
   }
 
   private static func receiveControl(_ connection: RecordConnection) throws -> ControlMessage {

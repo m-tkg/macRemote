@@ -36,11 +36,9 @@ public final class TileDecoder {
     }
     let grid = try TileGrid(width: width, height: height, tileSize: tileSize)
     let maxTileBytes = min(tileSize, width) * min(tileSize, height) * 4
-    guard maxTileBytes < Int.max, grid.rows <= Int.max / (maxTileBytes + 1) else {
-      throw RemoteError.invalidRecord
-    }
     guard maxTileBytes <= Int.max - 64 else { throw RemoteError.invalidRecord }
-    let scratchCapacity = (maxTileBytes + 63) & ~63
+    let scratchCapacity = (maxTileBytes + 1 + 63) & ~63
+    guard grid.rows <= Int.max / scratchCapacity else { throw RemoteError.invalidRecord }
     let scratchSize = scratchCapacity * grid.rows
     var scratch: UnsafeMutableRawPointer?
     guard posix_memalign(&scratch, 64, scratchSize) == 0, let scratch else {

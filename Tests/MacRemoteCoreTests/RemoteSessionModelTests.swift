@@ -1,12 +1,55 @@
 import Darwin
 import Foundation
 import IOSurface
+import MacRemoteVirtualDisplay
 import XCTest
 
 @testable import MacRemote
 @testable import MacRemoteCore
 
-final class RemoteSessionModelTests: XCTestCase {
+final class RemoteSessionModelTests: MemoryStoreTestCase {
+  func testVirtualDisplayRuntimeTypesMatchTheWrapper() {
+    XCTAssertTrue(MRVirtualDisplayHandle.runtimeSupportsExpectedAPI())
+  }
+
+  func testDirtyRectTransformKeepsPixelAndScaledCandidates() {
+    let points = CGRect(x: 400, y: 300, width: 50, height: 50)
+    let candidates = ScreenCaptureSender.dirtyRectCandidates([points], scale: 2)
+    XCTAssertEqual(candidates, [points, CGRect(x: 800, y: 600, width: 100, height: 100)])
+  }
+
+  func testVirtualDisplayPointDimensionsUseRequestedScaleWithoutDisplayMode() {
+    XCTAssertEqual(
+      ScreenCaptureSender.pixelDimension(points: 1512, modePixels: nil, requestedScale: 2), 3024)
+    XCTAssertEqual(
+      ScreenCaptureSender.pixelDimension(points: 1512, modePixels: 1512, requestedScale: 2), 1512)
+  }
+
+  func testMainDisplayRequestNormalizesScaleAndPixelDimensions() throws {
+    let retina = try RemoteSessionModel.displayRequest(
+      pointWidth: 1512, pointHeight: 982, backingScale: 2, refreshRate: 60)
+    XCTAssertEqual(retina.width, 3024)
+    XCTAssertEqual(retina.height, 1964)
+    XCTAssertEqual(retina.scale, 2)
+    let normalized = try RemoteSessionModel.displayRequest(
+      pointWidth: 1000, pointHeight: 800, backingScale: 1.5, refreshRate: 360)
+    XCTAssertEqual(normalized.scale, 2)
+    XCTAssertEqual(normalized.refreshRate, 240)
+  }
+
+  func testDisplayLayoutPreservesOriginsAndRestoresOnlyConnectedDisplays() {
+    let saved = [
+      DisplayOrigin(displayID: 1, origin: CGPoint(x: -1440, y: 0)),
+      DisplayOrigin(displayID: 2, origin: CGPoint(x: 0, y: 180)),
+      DisplayOrigin(displayID: 3, origin: CGPoint(x: 1920, y: -120)),
+    ]
+    let shifted = DisplayLayout.shiftedOrigins(saved, virtualDisplayWidth: 3024)
+    XCTAssertEqual(shifted.map(\.origin.x), [3024, 4464, 6384])
+    XCTAssertEqual(shifted.map(\.origin.y), [0, 180, -120])
+    XCTAssertEqual(
+      DisplayLayout.originsToRestore(saved, connectedDisplayIDs: [1, 3]).map(\.displayID), [1, 3])
+  }
+
   func testMainFrameStatisticsUpdatesAfterFiveSecondsIndependentOfLogWindow() {
     let start: UInt64 = 10_000
     var stats = MainFrameStatistics(now: start)
@@ -80,12 +123,14 @@ final class RemoteSessionModelTests: XCTestCase {
       beaconPort: beaconPort,
       tcpPort: tcpPort,
       beaconDestinationAddress: "127.0.0.1",
-      screenPermissionCheck: { false })
+      screenPermissionCheck: { false },
+      identityStore: IdentityStoreProvider.current,
+      allowsTestSessions: true)
     defer {
       model.stop()
       beaconListener.close()
-      try? IdentityStore.delete(service: identityService)
-      try? IdentityStore.delete(service: peerService)
+      try? IdentityStoreProvider.current.delete(service: identityService)
+      try? IdentityStoreProvider.current.delete(service: peerService)
     }
 
     model.start(
