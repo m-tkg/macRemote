@@ -1,3 +1,5 @@
+import AppKit
+import CoreGraphics
 import Darwin
 import Foundation
 import IOSurface
@@ -7,7 +9,67 @@ import XCTest
 @testable import MacRemote
 @testable import MacRemoteCore
 
+private final class RecordingCGEventPoster: CGEventPosting {
+  private(set) var events: [CGEvent] = []
+  func post(_ event: CGEvent) { events.append(event) }
+}
+
 final class RemoteSessionModelTests: MemoryStoreTestCase {
+  func testCornerHoverTrackerIsSmallAndPassesClicksThrough() {
+    let tracker = CornerHoverTrackingView(frame: CGRect(x: 0, y: 0, width: 140, height: 56))
+    tracker.updateTrackingAreas()
+
+    XCTAssertEqual(tracker.bounds.size, CGSize(width: 140, height: 56))
+    XCTAssertEqual(tracker.trackingAreas.count, 1)
+    XCTAssertTrue(tracker.trackingAreas[0].options.contains(.mouseEnteredAndExited))
+    XCTAssertNil(tracker.hitTest(NSPoint(x: 20, y: 20)))
+  }
+
+  func testInputReplayerUsesRecordingPosterAndReleasesHeldKey() throws {
+    let poster = RecordingCGEventPoster()
+    let replayer = InputReplayer(poster: poster)
+    replayer.configure(displayID: CGMainDisplayID(), pixelWidth: 1000, pixelHeight: 500)
+    try replayer.replay(.key(timestamp: 1, code: 12, isDown: true, flags: 0, isRepeat: true))
+    try replayer.replay(
+      .flagsChanged(timestamp: 2, code: 55, isDown: true, flags: 0x0010_0000))
+    try replayer.replay(
+      .pointer(timestamp: 3, kind: .rightDown, x: 100, y: 200, button: 1, clickCount: 1))
+    try replayer.replay(
+      .pointer(timestamp: 4, kind: .rightDrag, x: 200, y: 250, button: 1, clickCount: 1))
+    try replayer.replay(
+      .pointer(timestamp: 5, kind: .otherDown, x: 300, y: 300, button: 3, clickCount: 1))
+    try replayer.replay(
+      .pointer(timestamp: 6, kind: .otherDrag, x: 400, y: 350, button: 3, clickCount: 1))
+    try replayer.replay(
+      .scroll(timestamp: 7, deltaX: 0, deltaY: 2, isPrecise: true, phase: 2, momentumPhase: 3))
+    XCTAssertThrowsError(
+      try replayer.replay(
+        .pointer(timestamp: 8, kind: .move, x: 1000, y: 500, button: 0, clickCount: 0)))
+    replayer.releaseAll(timestamp: 2)
+    XCTAssertEqual(poster.events[0].getIntegerValueField(.keyboardEventAutorepeat), 1)
+    XCTAssertEqual(poster.events[1].type, .flagsChanged)
+    XCTAssertEqual(poster.events[2].type, .rightMouseDown)
+    XCTAssertEqual(poster.events[3].type, .rightMouseDragged)
+    XCTAssertEqual(poster.events[3].getIntegerValueField(.mouseEventButtonNumber), 1)
+    let displayBounds = CGDisplayBounds(CGMainDisplayID())
+    XCTAssertEqual(
+      poster.events[3].location.x,
+      displayBounds.minX + displayBounds.width * 0.2,
+      accuracy: 0.01)
+    XCTAssertEqual(poster.events[4].type, .otherMouseDown)
+    XCTAssertEqual(poster.events[4].getIntegerValueField(.mouseEventButtonNumber), 3)
+    XCTAssertEqual(poster.events[5].type, .otherMouseDragged)
+    XCTAssertEqual(poster.events[5].getIntegerValueField(.mouseEventButtonNumber), 3)
+    XCTAssertEqual(poster.events[6].type, .scrollWheel)
+    XCTAssertEqual(poster.events[6].getIntegerValueField(.scrollWheelEventIsContinuous), 1)
+    XCTAssertEqual(poster.events.count, 11)
+    XCTAssertEqual(poster.events[0].type, .keyDown)
+    XCTAssertEqual(poster.events[7].type, .keyUp)
+    XCTAssertEqual(poster.events[8].type, .flagsChanged)
+    XCTAssertEqual(poster.events[9].type, .rightMouseUp)
+    XCTAssertEqual(poster.events[10].type, .otherMouseUp)
+  }
+
   func testVirtualDisplayRuntimeTypesMatchTheWrapper() {
     XCTAssertTrue(MRVirtualDisplayHandle.runtimeSupportsExpectedAPI())
   }
@@ -86,6 +148,9 @@ final class RemoteSessionModelTests: MemoryStoreTestCase {
     let settings = AppSettings(defaults: defaults)
     XCTAssertEqual(settings.compression, .none)
     XCTAssertEqual(settings.maximumInFlight, 3)
+    XCTAssertTrue(settings.clipboardSharingEnabled)
+    settings.clipboardSharingEnabled = false
+    XCTAssertFalse(AppSettings(defaults: defaults).clipboardSharingEnabled)
     defaults.set(256, forKey: "compression")
     XCTAssertEqual(AppSettings(defaults: defaults).compression, .none)
   }
@@ -135,7 +200,8 @@ final class RemoteSessionModelTests: MemoryStoreTestCase {
 
     model.start(
       settings: SessionSettings(
-        role: .secondary, interfaceName: "lo0", compression: .none, maximumInFlight: 2))
+        role: .secondary, interfaceName: "lo0", compression: .none, maximumInFlight: 2,
+        clipboardSharingEnabled: true))
 
     let datagram = try XCTUnwrap(beaconListener.receiveDatagram(timeout: 5))
     let beacon = try Discovery.decodeBeacon(datagram.data, ownKey: nil, sourceIsLocal: false)

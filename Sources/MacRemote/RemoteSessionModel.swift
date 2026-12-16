@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import CoreGraphics
 import CryptoKit
 import Foundation
@@ -40,6 +41,48 @@ private final class DisplayResultBox {
     lock.lock()
     defer { lock.unlock() }
     return result
+  }
+}
+
+private struct QueuedInputEvent {
+  let event: InputEvent
+  let connectionID: ObjectIdentifier
+  let generation: UInt64
+}
+
+private struct PeerRequestedDisconnect: Error {}
+
+private final class ConnectionHeartbeat {
+  private let lock = NSLock()
+  private var tracker = HeartbeatTracker(clock: { DispatchTime.now().uptimeNanoseconds })
+  private var pingInFlight = false
+  func start() {
+    lock.lock()
+    tracker.start()
+    lock.unlock()
+  }
+  func received() {
+    lock.lock()
+    tracker.received()
+    lock.unlock()
+  }
+  var timedOut: Bool {
+    lock.lock()
+    let result = tracker.isTimedOut()
+    lock.unlock()
+    return result
+  }
+  func beginPing() -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    guard !pingInFlight else { return false }
+    pingInFlight = true
+    return true
+  }
+  func finishPing() {
+    lock.lock()
+    pingInFlight = false
+    lock.unlock()
   }
 }
 
@@ -186,15 +229,23 @@ private final class DisplayReconfigurationMonitor {
 
 final class RemoteSessionModel: ObservableObject {
   @Published private(set) var settings = SessionSettings(
-    role: .main, interfaceName: "bridge0", compression: .none, maximumInFlight: 3)
+    role: .main, interfaceName: "bridge0", compression: .none, maximumInFlight: 3,
+    clipboardSharingEnabled: true)
   @Published private(set) var peers: [DiscoveredPeer] = []
   @Published private(set) var status = "停止中"
   @Published private(set) var connected = false
   @Published private(set) var connecting = false
+  @Published private(set) var reconnecting = false
+  @Published private(set) var receiveMegabitsPerSecond = 0.0
+  @Published private(set) var inputLatencyMedianText = "—"
+  @Published private(set) var inputLatencyP95Text = "—"
   @Published private(set) var remoteName = ""
   @Published private(set) var receivedStream: StreamStart?
   @Published private(set) var aspectRatio: CGFloat = 16.0 / 9.0
   @Published private(set) var screenPermissionGranted = false
+  @Published private(set) var accessibilityPermissionGranted = false
+  @Published private(set) var importantNotice: String?
+  @Published private(set) var displayTransitioning = false
   @Published private(set) var framesPerSecond = 0.0
   @Published private(set) var latencyMedianText = "—"
   @Published private(set) var latencyP95Text = "—"
@@ -222,6 +273,16 @@ final class RemoteSessionModel: ObservableObject {
   private let approvalLock = NSLock()
   private let peerLock = NSLock()
   private let permissionLock = NSLock()
+  private let inputQueueLock = NSLock()
+  private let inputMetricsLock = NSLock()
+  private let pendingInputSequenceLock = NSLock()
+  private var inputQueue: [QueuedInputEvent] = []
+  private var inputQueueGeneration: UInt64 = 0
+  private var inputDrainScheduled = false
+  private var clipboardPollTimer: DispatchSourceTimer?
+  private var clipboardPollingConnectionID: ObjectIdentifier?
+  private var clipboardSyncState = ClipboardSyncState()
+  private let clipboardPasteboard: ClipboardPasteboard
   private var activeRun = 0
   private var isActive = false
   private var beaconStopSemaphore: DispatchSemaphore?
@@ -230,10 +291,15 @@ final class RemoteSessionModel: ObservableObject {
   private var recordConnection: RecordConnection?
   private var socketTransport: SocketTransport?
   private var activeSockets: [ObjectIdentifier: SocketTransport] = [:]
+  private var intentionalSockets: Set<ObjectIdentifier> = []
   private var identity: HandshakeIdentity?
   private var captureSender: ScreenCaptureSender?
   private var virtualDisplay: VirtualDisplay?
   private var virtualDisplayRun: Int?
+  private var virtualDisplayOwnerKey: Data?
+  private var virtualDisplayRequest: DisplayRequest?
+  private var virtualDisplayGrace: VirtualDisplayGrace?
+  private var connectedMainKey: Data?
   private var logicalMainDisplayID: UInt32?
   private var captureWaitID: UUID?
   private var captureWaitCancellation: (() -> Void)?
@@ -243,6 +309,7 @@ final class RemoteSessionModel: ObservableObject {
   private var approvalID: UUID?
   private var secondaryClaimID: UUID?
   private var permissionSnapshot = false
+  private var accessibilityPermissionSnapshot = false
   private let identityService: String
   private let peerService: String
   private let beaconPort: UInt16
@@ -257,7 +324,17 @@ final class RemoteSessionModel: ObservableObject {
   private var mainLogWindowStart = DispatchTime.now().uptimeNanoseconds
   private var mainDiagnosticReceived = 0
   private var mainDiagnosticAcked = 0
+  private var lastPeer: DiscoveredPeer?
+  private var reconnectAttempt = 0
+  private var reconnectGeneration: UInt64 = 0
+  private var reconnectWorkItem: DispatchWorkItem?
+  private var receivedVideoBytes: UInt64 = 0
+  private var receiveRateWindowStart = DispatchTime.now().uptimeNanoseconds
+  private var nextInputSequence: UInt64 = 1
+  private var inputLatencyLedger = InputLatencyLedger(sampleCapacity: 50, pendingCapacity: 128)
+  private var pendingSecondaryInputSequences: [(sequence: UInt64, replayedAt: UInt64)] = []
   let surfacePresenter = RemoteSurfacePresenter()
+  private let inputReplayer = InputReplayer()
 
   init(
     identityService: String = "com.mtkg.macRemote.identity",
@@ -267,7 +344,8 @@ final class RemoteSessionModel: ObservableObject {
     beaconDestinationAddress: String? = nil,
     screenPermissionCheck: @escaping () -> Bool = CGPreflightScreenCaptureAccess,
     identityStore: IdentityStoreProtocol = IdentityStoreProvider.current,
-    allowsTestSessions: Bool = false
+    allowsTestSessions: Bool = false,
+    clipboardPasteboard: ClipboardPasteboard? = nil
   ) {
     self.identityService = identityService
     self.peerService = peerService
@@ -277,6 +355,10 @@ final class RemoteSessionModel: ObservableObject {
     self.screenPermissionCheck = screenPermissionCheck
     self.identityStore = identityStore
     self.allowsTestSessions = allowsTestSessions
+    self.clipboardPasteboard =
+      clipboardPasteboard
+      ?? (IdentityStoreProvider.isTestHost
+        ? MemoryClipboardPasteboard() : SystemClipboardPasteboard())
   }
 
   var approvalPresented: Binding<Bool> {
@@ -293,6 +375,9 @@ final class RemoteSessionModel: ObservableObject {
       return
     }
     screenPermissionGranted = false
+    let hasAccessibility = settings.role == .main || accessibilityInputIsTrusted()
+    setAccessibilityPermissionSnapshot(hasAccessibility)
+    accessibilityPermissionGranted = hasAccessibility
     setPermissionSnapshot(false)
     stateLock.lock()
     activeRun += 1
@@ -302,6 +387,7 @@ final class RemoteSessionModel: ObservableObject {
     beaconStopSemaphore = stopSemaphore
     stateLock.unlock()
     status = settings.role == .main ? "Secondaryを検索中" : "Secondary待機中"
+    if settings.role == .secondary { scheduleAccessibilityPermissionRefresh(run: run) }
 
     bootstrapQueue.async { [weak self] in
       guard let self else { return }
@@ -343,13 +429,24 @@ final class RemoteSessionModel: ObservableObject {
   }
 
   func stop() {
+    stopClipboardPolling()
+    reconnectWorkItem?.cancel()
+    reconnectWorkItem = nil
+    reconnectAttempt = 0
+    reconnecting = false
+    connecting = false
+    lastPeer = nil
     stateLock.lock()
+    reconnectGeneration &+= 1
     isActive = false
     activeRun += 1
     let listener = tcpListener
     let beaconListener = beaconListener
     let sockets = Array(activeSockets.values)
+    intentionalSockets.removeAll()
     let sender = captureSender
+    let connection = recordConnection
+    let wasMain = settings.role == .main
     let display = virtualDisplay
     let cancelCaptureWait = captureWaitCancellation
     let stopSemaphore = beaconStopSemaphore
@@ -362,12 +459,25 @@ final class RemoteSessionModel: ObservableObject {
     captureSender = nil
     virtualDisplay = nil
     virtualDisplayRun = nil
+    virtualDisplayOwnerKey = nil
+    virtualDisplayRequest = nil
+    virtualDisplayGrace = nil
+    connectedMainKey = nil
     captureWaitCancellation = nil
     captureWaitID = nil
     keychainReady = false
     identity = nil
     stateLock.unlock()
     stopSemaphore?.signal()
+
+    resetInputQueue()
+    if wasMain, let connection {
+      sendQueue.async {
+        try? connection.send(
+          .input, InputEvent.allKeysUp(timestamp: DispatchTime.now().uptimeNanoseconds).encoded)
+      }
+    }
+    inputReplayer.suspend(timestamp: DispatchTime.now().uptimeNanoseconds)
 
     listener?.close()
     beaconListener?.close()
@@ -378,10 +488,12 @@ final class RemoteSessionModel: ObservableObject {
     cancelApproval()
     connected = false
     connecting = false
+    displayTransitioning = false
     surfacePresenter.clear()
     receivedStream = nil
     availableDisplays = []
     selectedDisplay = nil
+    importantNotice = nil
     remoteName = ""
     resetStatistics()
     peers = []
@@ -405,20 +517,283 @@ final class RemoteSessionModel: ObservableObject {
     }
   }
 
+  func requestAccessibilityPermission() {
+    let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+    accessibilityPermissionGranted = AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
+    setAccessibilityPermissionSnapshot(accessibilityPermissionGranted)
+    if !accessibilityPermissionGranted {
+      status = "システム設定でアクセシビリティを許可してください"
+    } else {
+      status = connected ? "接続中: \(remoteName)" : "アクセシビリティを許可済み"
+      if let connection = currentConnection().0 {
+        try? connection.send(
+          .control, ControlMessage.notice("アクセシビリティの許可が有効です").encoded)
+      }
+    }
+    scheduleAccessibilityPermissionRefresh(run: currentRun())
+  }
+
+  func dismissImportantNotice() { importantNotice = nil }
+
+  private var hasAccessibilityPermission: Bool {
+    permissionLock.lock()
+    defer { permissionLock.unlock() }
+    return accessibilityPermissionSnapshot
+  }
+
+  private func setAccessibilityPermissionSnapshot(_ value: Bool) {
+    permissionLock.lock()
+    accessibilityPermissionSnapshot = value
+    permissionLock.unlock()
+  }
+
+  private func scheduleAccessibilityPermissionRefresh(run: Int) {
+    DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+      guard let self, self.isRunActive(run), self.settings.role == .secondary else { return }
+      let trusted = accessibilityInputIsTrusted()
+      let previous = self.hasAccessibilityPermission
+      self.setAccessibilityPermissionSnapshot(trusted)
+      self.accessibilityPermissionGranted = trusted
+      if trusted != previous, let connection = self.currentConnection().0 {
+        let notice = trusted ? "アクセシビリティの許可が有効です" : "アクセシビリティの許可が必要です"
+        try? connection.send(.control, ControlMessage.notice(notice).encoded)
+      }
+      if !trusted { self.scheduleAccessibilityPermissionRefresh(run: run) }
+    }
+  }
+
+  func sendInputEvent(_ event: InputEvent) {
+    guard settings.role == .main, connected, !displayTransitioning else { return }
+    stateLock.lock()
+    let connection = recordConnection
+    let run = activeRun
+    stateLock.unlock()
+    guard let connection else { return }
+    let connectionID = ObjectIdentifier(connection)
+    inputQueueLock.lock()
+    let generation = inputQueueGeneration
+    let queued = QueuedInputEvent(
+      event: event, connectionID: connectionID, generation: generation)
+    if case .pointer(_, .move, _, _, _, _) = event,
+      let last = inputQueue.last,
+      case .pointer(_, .move, _, _, _, _) = last.event,
+      last.connectionID == connectionID, last.generation == generation
+    {
+      inputQueue[inputQueue.count - 1] = queued
+    } else {
+      inputQueue.append(queued)
+    }
+    let shouldSchedule = !inputDrainScheduled
+    inputDrainScheduled = true
+    inputQueueLock.unlock()
+    if shouldSchedule {
+      scheduleInputDrain(connection: connection, run: run, generation: generation)
+    }
+  }
+
+  func setClipboardSharingEnabled(_ enabled: Bool) {
+    guard Thread.isMainThread else {
+      DispatchQueue.main.async { [weak self] in self?.setClipboardSharingEnabled(enabled) }
+      return
+    }
+    guard settings.clipboardSharingEnabled != enabled else { return }
+    settings.clipboardSharingEnabled = enabled
+    clipboardSyncState.refreshBaseline(changeCount: clipboardPasteboard.changeCount)
+  }
+
+  func releaseAllInput() {
+    sendInputEvent(.allKeysUp(timestamp: DispatchTime.now().uptimeNanoseconds))
+  }
+
+  func toggleFullScreen() {
+    guard settings.role == .main,
+      let window = NSApp.keyWindow ?? NSApp.mainWindow
+    else { return }
+    guard connected || window.styleMask.contains(.fullScreen) else { return }
+    window.toggleFullScreen(nil)
+  }
+
+  private func startClipboardPolling(connection: RecordConnection, run: Int) {
+    DispatchQueue.main.async { [weak self] in
+      guard let self, self.isRunActive(run) else { return }
+      let connectionID = ObjectIdentifier(connection)
+      guard self.clipboardPollingConnectionID != connectionID else { return }
+      self.stopClipboardPolling()
+      self.clipboardPollingConnectionID = connectionID
+      self.clipboardSyncState.begin(changeCount: self.clipboardPasteboard.changeCount)
+      let timer = DispatchSource.makeTimerSource(queue: .main)
+      timer.schedule(deadline: .now() + .milliseconds(500), repeating: .milliseconds(500))
+      timer.setEventHandler { [weak self] in
+        guard let self, self.isRunActive(run),
+          self.clipboardPollingConnectionID == connectionID
+        else { return }
+        switch self.clipboardSyncState.poll(
+          pasteboard: self.clipboardPasteboard,
+          enabled: self.settings.clipboardSharingEnabled)
+        {
+        case .unchanged, .ignored:
+          break
+        case .tooLarge:
+          let notice = "クリップボードが大きすぎるため送りませんでした"
+          self.status = notice
+          self.importantNotice = notice
+        case .send(let message):
+          self.sendQueue.async {
+            do { try connection.send(.clipboard, message.encoded) } catch {
+              if let socket = self.socket(for: connection, run: run) {
+                socket.close()
+                self.publishDisconnected(error: error, run: run, socket: socket)
+              }
+            }
+          }
+        }
+      }
+      self.clipboardPollTimer = timer
+      timer.resume()
+    }
+  }
+
+  private func stopClipboardPolling() {
+    guard Thread.isMainThread else {
+      DispatchQueue.main.async { [weak self] in self?.stopClipboardPolling() }
+      return
+    }
+    clipboardPollTimer?.cancel()
+    clipboardPollTimer = nil
+    clipboardPollingConnectionID = nil
+    clipboardSyncState = ClipboardSyncState()
+  }
+
+  private func receiveClipboard(_ payload: Data, run: Int) throws {
+    let message = try ClipboardMessage.decode(payload)
+    try DispatchQueue.main.sync {
+      guard isRunActive(run) else { throw RemoteError.authenticationFailed }
+      _ = try clipboardSyncState.receive(
+        message, pasteboard: clipboardPasteboard,
+        enabled: settings.clipboardSharingEnabled)
+    }
+  }
+
+  private func socket(for connection: RecordConnection, run: Int) -> SocketTransport? {
+    stateLock.lock()
+    defer { stateLock.unlock() }
+    guard isActive, activeRun == run, recordConnection === connection else { return nil }
+    return socketTransport
+  }
+
+  private func scheduleInputDrain(
+    connection: RecordConnection, run: Int, generation: UInt64
+  ) {
+    sendQueue.async { [weak self] in
+      guard let self else { return }
+      self.drainInputQueue(connection: connection, run: run, generation: generation)
+    }
+  }
+
+  private func drainInputQueue(
+    connection: RecordConnection, run: Int, generation: UInt64
+  ) {
+    var sentCount = 0
+    while true {
+      inputQueueLock.lock()
+      if inputQueueGeneration != generation {
+        inputDrainScheduled = false
+        let hasPending = !inputQueue.isEmpty
+        inputQueueLock.unlock()
+        let current = currentConnection()
+        if hasPending, let nextConnection = current.0 {
+          inputQueueLock.lock()
+          let nextGeneration = inputQueueGeneration
+          let shouldReschedule = !inputDrainScheduled && !inputQueue.isEmpty
+          if shouldReschedule { inputDrainScheduled = true }
+          inputQueueLock.unlock()
+          if shouldReschedule {
+            scheduleInputDrain(
+              connection: nextConnection, run: current.1, generation: nextGeneration)
+          }
+        }
+        return
+      }
+      guard let next = inputQueue.first else {
+        inputDrainScheduled = false
+        inputQueueLock.unlock()
+        return
+      }
+      inputQueue.removeFirst()
+      inputQueueLock.unlock()
+
+      guard next.generation == generation,
+        next.connectionID == ObjectIdentifier(connection), isRunActive(run),
+        currentConnection().0 === connection
+      else {
+        resetInputQueue(ifGeneration: generation)
+        return
+      }
+      var queuedSequence: UInt64?
+      do {
+        if case .key(_, _, true, _, _) = next.event {
+          let sequence = nextInputSequence
+          queuedSequence = sequence
+          nextInputSequence &+= 1
+          inputMetricsLock.lock()
+          let sentAt = DispatchTime.now().uptimeNanoseconds
+          inputLatencyLedger.recordSent(sequence: sequence, at: sentAt)
+          inputMetricsLock.unlock()
+          try connection.send(.control, ControlMessage.inputSequence(sequence).encoded)
+        }
+        try connection.send(.input, next.event.encoded)
+      } catch {
+        if let failedSequence = queuedSequence {
+          inputMetricsLock.lock()
+          inputLatencyLedger.cancel(sequence: failedSequence)
+          inputMetricsLock.unlock()
+        }
+        resetInputQueue(ifGeneration: generation)
+        stateLock.lock()
+        let socket = recordConnection === connection ? socketTransport : nil
+        stateLock.unlock()
+        socket?.close()
+        return
+      }
+      sentCount += 1
+      if sentCount == 32 {
+        scheduleInputDrain(connection: connection, run: run, generation: generation)
+        return
+      }
+    }
+  }
+
+  private func resetInputQueue(ifGeneration generation: UInt64? = nil) {
+    inputQueueLock.lock()
+    if generation == nil || inputQueueGeneration == generation {
+      inputQueueGeneration &+= 1
+      inputQueue.removeAll()
+      inputDrainScheduled = false
+    }
+    inputQueueLock.unlock()
+  }
+
+  private func currentConnection() -> (RecordConnection?, Int) {
+    stateLock.lock()
+    defer { stateLock.unlock() }
+    return (recordConnection, activeRun)
+  }
+
   func selectDisplay(_ selection: DisplaySelection) {
     guard settings.role == .main, connected,
       let list = try? DisplayList(displays: availableDisplays)
     else { return }
     let valid = DisplaySelectionResolver.valid(selection, in: list)
     selectedDisplay = valid
+    displayTransitioning = true
     saveDisplayPreference(valid, list: list)
+    resetInputQueue()
     sendQueue.async { [weak self] in
       guard let self else { return }
-      self.stateLock.lock()
-      let connection = self.recordConnection
-      let run = self.activeRun
-      self.stateLock.unlock()
-      guard let connection, self.isRunActive(run) else { return }
+      let current = self.currentConnection()
+      guard let connection = current.0, self.isRunActive(current.1) else { return }
+      try? connection.send(
+        .input, InputEvent.allKeysUp(timestamp: DispatchTime.now().uptimeNanoseconds).encoded)
       try? connection.send(.control, ControlMessage.selectDisplay(valid).encoded)
     }
   }
@@ -456,8 +831,19 @@ final class RemoteSessionModel: ObservableObject {
     }
     stateLock.lock()
     let isKeychainReady = keychainReady
+    let attemptGeneration = reconnectGeneration
     stateLock.unlock()
     guard settings.role == .main, isKeychainReady, !connecting, !connected else { return }
+    resetInputQueue()
+    stopClipboardPolling()
+    let isReconnectAttempt = reconnecting
+    lastPeer = peer
+    reconnectWorkItem?.cancel()
+    reconnectWorkItem = nil
+    selectedDisplay = nil
+    availableDisplays = []
+    displayTransitioning = true
+    importantNotice = nil
     connecting = true
     status = "\(peer.name) に接続中"
     let run = currentRun()
@@ -478,7 +864,9 @@ final class RemoteSessionModel: ObservableObject {
         let connectedSocket = try SocketTransport.connect(
           host: peer.address, port: self.tcpPort, interface: interface)
         socket = connectedSocket
-        guard self.trackSocket(connectedSocket, run: run) else { return }
+        guard self.trackSocket(
+          connectedSocket, run: run, expectedReconnectGeneration: attemptGeneration)
+        else { return }
         let identity = try self.currentIdentity(run: run)
         let result = try Pairing.authenticate(
           socket: connectedSocket,
@@ -498,21 +886,107 @@ final class RemoteSessionModel: ObservableObject {
         }
         guard
           self.installConnection(
-            result.0, socket: connectedSocket, sender: nil, run: run)
+            result.0, socket: connectedSocket, sender: nil, run: run,
+            expectedReconnectGeneration: attemptGeneration)
         else {
           self.untrackSocket(connectedSocket)
           return
         }
         try result.0.send(.control, ControlMessage.displayRequest(request).encoded)
-        self.publishConnected(name: peer.name, run: run)
+        self.publishConnected(
+          name: peer.name, run: run, socket: connectedSocket,
+          expectedReconnectGeneration: attemptGeneration)
         self.receiveMain(connection: result.0, socket: connectedSocket, run: run)
       } catch {
         socket?.close()
-        if let socket {
+        if isReconnectAttempt {
+          if let socket { self.untrackSocket(socket) }
+          DispatchQueue.main.async {
+            guard self.isRunActive(run), self.reconnecting,
+              self.isReconnectGenerationCurrent(attemptGeneration),
+              self.shouldContinueReconnect(after: error)
+            else {
+              if self.isRunActive(run), self.isReconnectGenerationCurrent(attemptGeneration) {
+                self.cancelReconnect()
+              }
+              return
+            }
+            self.connecting = false
+            self.scheduleReconnectAttempt()
+          }
+        } else if let socket {
           self.publishDisconnected(error: error, run: run, socket: socket)
+        } else {
+          DispatchQueue.main.async { self.connecting = false }
         }
       }
     }
+  }
+
+  func cancelReconnect() {
+    reconnectWorkItem?.cancel()
+    reconnectWorkItem = nil
+    stateLock.lock()
+    reconnectGeneration &+= 1
+    let sockets = Array(activeSockets.values)
+    for socket in sockets { intentionalSockets.insert(ObjectIdentifier(socket)) }
+    stateLock.unlock()
+    sockets.forEach { $0.close() }
+    reconnecting = false
+    connecting = false
+    reconnectAttempt = 0
+    lastPeer = nil
+    cancelApproval()
+    selectedDisplay = nil
+    availableDisplays = []
+    receivedStream = nil
+    displayTransitioning = false
+    surfacePresenter.clear()
+    status = "切断されました"
+  }
+
+  func disconnect() {
+    guard Thread.isMainThread else {
+      DispatchQueue.main.async { [weak self] in self?.disconnect() }
+      return
+    }
+    stateLock.lock()
+    let socket = socketTransport
+    let connection = recordConnection
+    if let socket { intentionalSockets.insert(ObjectIdentifier(socket)) }
+    stateLock.unlock()
+    guard let socket else { return }
+    sendQueue.async {
+      try? connection?.send(.control, ControlMessage.bye("user").encoded)
+      socket.close()
+    }
+  }
+
+  private func scheduleReconnectAttempt() {
+    guard reconnecting, !connecting, !connected, let peer = lastPeer else { return }
+    reconnectWorkItem?.cancel()
+    let delay = ReconnectPolicy.delay(attempt: reconnectAttempt)
+    reconnectAttempt += 1
+    let item = DispatchWorkItem { [weak self] in
+      guard let self, self.reconnecting, !self.connected, !self.connecting else { return }
+      self.connect(to: self.peers.first(where: { $0.key == peer.key }) ?? peer)
+    }
+    reconnectWorkItem = item
+    DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+  }
+
+  private func shouldContinueReconnect(after error: Error) -> Bool {
+    guard let remoteError = error as? RemoteError else { return true }
+    switch remoteError {
+    case .authenticationFailed, .versionMismatch, .peerRequestedDisconnect:
+      return false
+    default:
+      return true
+    }
+  }
+
+  private static func isPeerRequestedDisconnect(_ error: Error) -> Bool {
+    error is PeerRequestedDisconnect || (error as? RemoteError) == .peerRequestedDisconnect
   }
 
   func resolveApproval(_ approved: Bool) {
@@ -564,6 +1038,7 @@ final class RemoteSessionModel: ObservableObject {
       var observations: [Data: PeerObservation] = [:]
       while self.isRunActive(run) {
         do {
+          var newlyObservedPeerKey: Data?
           if let (beacon, address) = try listener.receiveNext(timeout: 1),
             self.isRunActive(run)
           {
@@ -574,6 +1049,7 @@ final class RemoteSessionModel: ObservableObject {
             self.peerNames[key] = beacon.name
             self.peerLock.unlock()
             if settings.role == .main, beacon.role == "secondary" {
+              newlyObservedPeerKey = key
               let peer = DiscoveredPeer(
                 name: beacon.name,
                 address: address,
@@ -587,7 +1063,9 @@ final class RemoteSessionModel: ObservableObject {
           }
           let now = ProcessInfo.processInfo.systemUptime
           observations = observations.filter { now - $0.value.lastSeen <= 4 }
-          self.publishPeers(observations.values.map(\.peer), run: run)
+          self.publishPeers(
+            observations.values.map(\.peer), run: run,
+            newlyObservedPeerKey: newlyObservedPeerKey)
         } catch {
           guard self.isRunActive(run) else { return }
           self.publishStatus("検索中: \(error.localizedDescription)", run: run)
@@ -661,11 +1139,29 @@ final class RemoteSessionModel: ObservableObject {
     claimID: UUID
   ) {
     var sender: ScreenCaptureSender?
+    var authenticatedMainKey: Data?
+    var preserveVirtualDisplay = false
+    var selectionAccepted = false
+    var selectedVirtualForSession = false
+    var activeCaptureState: SecondaryCaptureState?
     defer {
+      stopClipboardPolling()
+      inputReplayer.suspend(timestamp: DispatchTime.now().uptimeNanoseconds)
       sender?.stop()
       socket.close()
-      untrackSocket(socket)
-      if let display = takeVirtualDisplay(run: run) { display.destroy() }
+      if !isInstalledSocket(socket) { untrackSocket(socket) }
+      let currentlySelectedVirtual = activeCaptureState?.snapshot().0 == .virtual
+      if selectionAccepted, let authenticatedMainKey,
+        (currentlySelectedVirtual || activeCaptureState == nil && selectedVirtualForSession),
+        ownsVirtualDisplay(ownerKey: authenticatedMainKey, run: run),
+        let display = currentVirtualDisplay(run: run)
+      {
+        if preserveVirtualDisplay {
+          scheduleVirtualDisplayExpiry(display: display, run: run)
+        } else if let owned = takeVirtualDisplay(run: run) {
+          owned.destroy()
+        }
+      }
       releaseSecondaryClaim(claimID)
     }
     do {
@@ -677,7 +1173,11 @@ final class RemoteSessionModel: ObservableObject {
         approve: { [weak self] sas in self?.requestApproval(sas, socket: socket) ?? false },
         peerNameForKey: { [weak self] key in self?.remotePeerName(for: key) ?? name },
         service: peerService,
-        identityStore: identityStore)
+        identityStore: identityStore,
+        onAuthenticatedPeerKey: { authenticatedMainKey = $0 })
+      stateLock.lock()
+      connectedMainKey = authenticatedMainKey
+      stateLock.unlock()
       guard isRunActive(run) else {
         socket.close()
         untrackSocket(socket)
@@ -698,20 +1198,29 @@ final class RemoteSessionModel: ObservableObject {
         makeList: { [weak self] in try? self?.currentDisplayList() })
       displayMonitor.start()
       defer { displayMonitor.stop() }
-      let (selectionChannel, selectionPayload) = try result.0.receive()
-      guard selectionChannel == .control,
-        case .selectDisplay(let requestedSelection) = try ControlMessage.decode(selectionPayload)
-      else { throw RemoteError.invalidRecord }
+      let requestedSelection = try DisplayNegotiation.receiveSelection(over: result.0)
+      selectionAccepted = true
       var selection = DisplaySelectionResolver.valid(requestedSelection, in: initialList)
       var requestedDisplay: SCDisplay?
       var requestedPixelSize: CGSize?
       if case .virtual = selection {
         do {
-          let created = try VirtualDisplay(
-            request: request, isCancelled: { !self.isRunActive(run) })
-          guard installVirtualDisplay(created, run: run) else {
-            created.destroy()
-            throw VirtualDisplayError.cancelled
+          let created: VirtualDisplay
+          let reused = authenticatedMainKey.flatMap {
+            self.takeReusableVirtualDisplay(ownerKey: $0, request: request, run: run)
+          }
+          if let reused {
+            created = reused
+          } else {
+            takeVirtualDisplay(run: run)?.destroy()
+            created = try VirtualDisplay(
+              request: request, isCancelled: { !self.isRunActive(run) })
+            guard installVirtualDisplay(
+              created, run: run, ownerKey: authenticatedMainKey, request: request)
+            else {
+              created.destroy()
+              throw VirtualDisplayError.cancelled
+            }
           }
           let resultBox = DisplayResultBox()
           let semaphore = DispatchSemaphore(value: 0)
@@ -735,6 +1244,7 @@ final class RemoteSessionModel: ObservableObject {
           requestedDisplay = try result.get()
           requestedPixelSize = CGSize(
             width: CGFloat(request.width), height: CGFloat(request.height))
+          selectedVirtualForSession = true
         } catch {
           if let display = takeVirtualDisplay(run: run) { display.destroy() }
           selection = DisplaySelectionResolver.initial(from: initialList, previous: nil)
@@ -743,6 +1253,7 @@ final class RemoteSessionModel: ObservableObject {
         }
       }
       if case .physical(let displayID) = selection {
+        takeVirtualDisplay(run: run)?.destroy()
         let content = try tryAwaitShareableContent()
         requestedDisplay = content.displays.first(where: { $0.displayID == displayID })
         if requestedDisplay == nil {
@@ -756,7 +1267,13 @@ final class RemoteSessionModel: ObservableObject {
       if !hasScreenPermission {
         try result.0.send(.control, ControlMessage.notice("画面収録の許可が必要です").encoded)
       }
+      if !hasAccessibilityPermission {
+        try result.0.send(
+          .control, ControlMessage.notice("アクセシビリティの許可が必要です").encoded)
+      }
       guard isRunActive(run) else { throw VirtualDisplayError.cancelled }
+      configureInputReplayer(
+        display: requestedDisplay, pixelSize: requestedPixelSize)
       let createdSender = makeSecondarySender(
         connection: result.0, socket: socket, settings: settings, run: run,
         requestedDisplay: requestedDisplay, requestedDisplayScale: UInt32(request.scale),
@@ -766,14 +1283,18 @@ final class RemoteSessionModel: ObservableObject {
         throw VirtualDisplayError.cancelled
       }
       sender = createdSender
-      publishConnected(name: name, run: run)
+      publishConnected(name: name, run: run, socket: socket)
       if hasScreenPermission {
         createdSender.start()
       } else {
         publishStatus("画面収録の許可が必要です", run: run)
       }
+      if !hasAccessibilityPermission {
+        publishStatus("アクセシビリティの許可が必要です。映像のみ表示しています", run: run)
+      }
       let captureState = SecondaryCaptureState(selection: selection, sender: createdSender)
-      receiveSecondary(
+      activeCaptureState = captureState
+      preserveVirtualDisplay = receiveSecondary(
         connection: result.0, socket: socket, captureState: captureState, request: request,
         initialList: initialList, settings: settings, run: run)
     } catch {
@@ -797,6 +1318,19 @@ final class RemoteSessionModel: ObservableObject {
         ? nil : CGFloat(requestedDisplayScale ?? 1),
       requestedPixelSize: requestedPixelSize,
       initialFrameNumber: initialFrameNumber,
+      onBeforeVideoFrame: { [weak self] captureTime in
+        guard let self else { return }
+        self.pendingInputSequenceLock.lock()
+        let count = self.pendingSecondaryInputSequences.prefix {
+          $0.replayedAt <= captureTime
+        }.count
+        let sequences = Array(self.pendingSecondaryInputSequences.prefix(count))
+        self.pendingSecondaryInputSequences.removeFirst(count)
+        self.pendingInputSequenceLock.unlock()
+        for item in sequences {
+          try? connection.send(.control, ControlMessage.inputApplied(item.sequence).encoded)
+        }
+      },
       onStatistics: { [weak self] summary, fps in
         self?.publishStatistics(summary, fps: fps, run: run)
         let milliFPS = UInt32(max(0, min(Double(UInt32.max), (fps * 1_000).rounded())))
@@ -851,16 +1385,60 @@ final class RemoteSessionModel: ObservableObject {
   private func receiveSecondary(
     connection: RecordConnection, socket: SocketTransport, captureState: SecondaryCaptureState,
     request: DisplayRequest, initialList: DisplayList, settings: SessionSettings, run: Int
-  ) {
+  ) -> Bool {
+    let heartbeat = ConnectionHeartbeat()
+    let heartbeatTimer = makeHeartbeatTimer(
+      connection: connection, socket: socket, run: run, heartbeat: heartbeat, isMain: false,
+      startImmediately: true)
+    defer { heartbeatTimer.cancel() }
+    defer {
+      stopClipboardPolling()
+      inputReplayer.suspend(timestamp: DispatchTime.now().uptimeNanoseconds)
+    }
+    startClipboardPolling(connection: connection, run: run)
     do {
       while isRunActive(run) {
         let (channel, payload) = try connection.receive()
+        heartbeat.received()
+        if channel == .clipboard {
+          try receiveClipboard(payload, run: run)
+          continue
+        }
+        if channel == .input {
+          guard let event = try? InputEvent.decode(payload) else {
+            throw RemoteError.invalidRecord
+          }
+          guard isRunActive(run) else { continue }
+          if hasAccessibilityPermission { try inputReplayer.replay(event) }
+          if case .key(_, _, true, _, _) = event {
+            pendingInputSequenceLock.lock()
+            if let sequence = pendingSecondaryInputSequence {
+              if hasAccessibilityPermission {
+                if pendingSecondaryInputSequences.count >= 128 {
+                  pendingSecondaryInputSequences.removeFirst()
+                }
+                pendingSecondaryInputSequences.append((sequence, DispatchTime.now().uptimeNanoseconds))
+              }
+              pendingSecondaryInputSequence = nil
+            }
+            pendingInputSequenceLock.unlock()
+          }
+          continue
+        }
         guard channel == .control else { throw RemoteError.invalidRecord }
         switch try ControlMessage.decode(payload) {
+        case .inputSequence(let sequence):
+          pendingInputSequenceLock.lock()
+          pendingSecondaryInputSequence = sequence
+          pendingInputSequenceLock.unlock()
+        case .ping(let value):
+          try connection.send(.control, ControlMessage.pong(value).encoded)
+        case .pong:
+          break
         case .frameAck(let frame):
           captureState.acknowledge(frame)
         case .bye:
-          throw RemoteError.authenticationFailed
+          throw PeerRequestedDisconnect()
         case .selectDisplay(let requested):
           let latestList = (try? currentDisplayList()) ?? initialList
           let revision = captureState.request(requested, list: latestList)
@@ -876,10 +1454,13 @@ final class RemoteSessionModel: ObservableObject {
         }
       }
     } catch {
+      let unexpected = !Self.isPeerRequestedDisconnect(error)
       socket.close()
       captureState.senderSnapshot().stop()
       publishDisconnected(error: error, run: run, socket: socket)
+      return unexpected
     }
+    return false
   }
 
   private func reconfigureSecondary(
@@ -887,28 +1468,37 @@ final class RemoteSessionModel: ObservableObject {
     request: DisplayRequest, list: DisplayList, connection: RecordConnection,
     socket: SocketTransport, settings: SessionSettings, run: Int
   ) {
-    guard captureState.accepts(revision), isRunActive(run) else { return }
+    guard captureState.accepts(revision), isRunActive(run), isInstalledSocket(socket) else { return }
+    inputReplayer.suspend(timestamp: DispatchTime.now().uptimeNanoseconds)
     let previousSender = captureState.senderSnapshot()
     previousSender.stopAndWait()
     let nextFrameNumber = previousSender.nextFrameNumber
     if let oldDisplay = takeVirtualDisplay(run: run) { oldDisplay.destroy() }
-    guard captureState.accepts(revision), isRunActive(run) else { return }
+    guard captureState.accepts(revision), isRunActive(run), isInstalledSocket(socket) else { return }
 
     var selection = DisplaySelectionResolver.valid(requested, in: list)
     var display: SCDisplay?
     var pixelSize: CGSize?
+    var createdVirtualDisplay: VirtualDisplay?
     if selection == .virtual {
       do {
+        guard isInstalledSocket(socket) else { return }
         let virtual = try VirtualDisplay(
           request: request, isCancelled: { !self.isRunActive(run) })
-        guard installVirtualDisplay(virtual, run: run) else {
+        createdVirtualDisplay = virtual
+        guard installVirtualDisplay(virtual, run: run, request: request, socket: socket) else {
           virtual.destroy()
           return
         }
         display = try waitForCaptureDisplay(virtual, run: run)
+        guard isInstalledSocket(socket) else {
+          discardVirtualDisplay(virtual, run: run)
+          return
+        }
         pixelSize = CGSize(width: CGFloat(request.width), height: CGFloat(request.height))
       } catch {
-        if let virtual = takeVirtualDisplay(run: run) { virtual.destroy() }
+        if let virtual = createdVirtualDisplay { discardVirtualDisplay(virtual, run: run) }
+        guard isInstalledSocket(socket) else { return }
         selection = DisplaySelectionResolver.initial(from: list, previous: nil)
         try? connection.send(
           .control,
@@ -932,18 +1522,45 @@ final class RemoteSessionModel: ObservableObject {
         return
       }
     }
-    guard captureState.accepts(revision), isRunActive(run), let display else { return }
+    guard captureState.accepts(revision), isRunActive(run), isInstalledSocket(socket),
+      let display else {
+      if let createdVirtualDisplay { discardVirtualDisplay(createdVirtualDisplay, run: run) }
+      return
+    }
+    configureInputReplayer(display: display, pixelSize: pixelSize)
     let sender = makeSecondarySender(
       connection: connection, socket: socket, settings: settings, run: run,
       requestedDisplay: display,
       requestedDisplayScale: pixelSize == nil ? nil : UInt32(request.scale),
       requestedPixelSize: pixelSize, initialFrameNumber: nextFrameNumber)
     captureState.replaceSender(sender)
-    guard installConnection(connection, socket: socket, sender: sender, run: run) else {
+    guard installConnection(
+      connection, socket: socket, sender: sender, run: run, requireInstalledSocket: true)
+    else {
       sender.stop()
+      if let createdVirtualDisplay { discardVirtualDisplay(createdVirtualDisplay, run: run) }
       return
     }
     sender.start()
+  }
+
+  private func configureInputReplayer(display: SCDisplay?, pixelSize: CGSize?) {
+    let displayID = display?.displayID ?? CGMainDisplayID()
+    let bounds = CGDisplayBounds(displayID)
+    let mode = CGDisplayCopyDisplayMode(displayID)
+    let width =
+      pixelSize.map { Int($0.width) }
+      ?? ScreenCaptureSender.pixelDimension(
+        points: CGFloat(display?.width ?? Int(bounds.width)),
+        modePixels: mode?.pixelWidth, requestedScale: nil)
+    let height =
+      pixelSize.map { Int($0.height) }
+      ?? ScreenCaptureSender.pixelDimension(
+        points: CGFloat(display?.height ?? Int(bounds.height)),
+        modePixels: mode?.pixelHeight, requestedScale: nil)
+    inputReplayer.configure(
+      displayID: displayID, pixelWidth: UInt32(max(1, width)),
+      pixelHeight: UInt32(max(1, height)))
   }
 
   private func waitForCaptureDisplay(_ display: VirtualDisplay, run: Int) throws -> SCDisplay {
@@ -965,21 +1582,43 @@ final class RemoteSessionModel: ObservableObject {
   }
 
   private func receiveMain(connection: RecordConnection, socket: SocketTransport, run: Int) {
+    let heartbeat = ConnectionHeartbeat()
+    let heartbeatTimer = makeHeartbeatTimer(
+      connection: connection, socket: socket, run: run, heartbeat: heartbeat, isMain: true,
+      startImmediately: false)
+    defer { heartbeatTimer.cancel() }
     var displayPool: IOSurfaceFramePool?
-    defer { displayPool?.abortFrame() }
+    var receivedInitialDisplayList = false
+    defer {
+      stopClipboardPolling()
+      displayPool?.abortFrame()
+    }
     do {
       while isRunActive(run) {
         let (channel, payload) = try connection.receive()
+        heartbeat.received()
         switch channel {
+        case .clipboard:
+          try receiveClipboard(payload, run: run)
         case .control:
           switch try ControlMessage.decode(payload) {
+          case .inputApplied(let sequence):
+            inputMetricsLock.lock()
+            _ = inputLatencyLedger.recordApplied(sequence: sequence)
+            inputMetricsLock.unlock()
+          case .ping(let value):
+            try connection.send(.control, ControlMessage.pong(value).encoded)
+          case .pong:
+            break
           case .streamStart(let stream):
+            heartbeat.start()
             displayPool?.abortFrame()
             displayPool = try IOSurfaceFramePool(stream: stream)
             DispatchQueue.main.async { [weak self] in
               guard let self, self.isRunActive(run) else { return }
               self.receivedStream = stream
               self.aspectRatio = CGFloat(stream.width) / CGFloat(stream.height)
+              self.displayTransitioning = false
             }
           case .videoStatistics(let fpsMilli, let median, let p95):
             DispatchQueue.main.async { [weak self] in
@@ -992,38 +1631,52 @@ final class RemoteSessionModel: ObservableObject {
             DispatchQueue.main.async { [weak self] in
               guard let self, self.isRunActive(run) else { return }
               self.status = message
+              if message.contains("アクセシビリティ") || message.contains("仮想ディスプレイ") {
+                self.importantNotice = message.contains("有効") ? nil : message
+              }
             }
           case .displayList(let list):
-            var selection = DisplaySelectionResolver.initial(
-              from: list, previous: previousDisplayPreference())
-            var removedSelection = false
-            var shouldSendSelection = true
+            let isInitialDisplayList = !receivedInitialDisplayList
+            receivedInitialDisplayList = true
+            var currentSelection: DisplaySelection?
             DispatchQueue.main.sync { [weak self] in
               guard let self, self.isRunActive(run) else { return }
-              if let current = self.selectedDisplay {
-                selection = DisplaySelectionResolver.valid(current, in: list)
-                removedSelection = selection != current
-                shouldSendSelection = removedSelection
-              }
+              currentSelection = self.selectedDisplay
+            }
+            let decision = DisplayNegotiation.decision(
+              list: list, previous: previousDisplayPreference(), current: currentSelection,
+              isInitial: isInitialDisplayList)
+            let selection = decision.selection
+            DispatchQueue.main.sync { [weak self] in
+              guard let self, self.isRunActive(run) else { return }
               self.availableDisplays = list.displays
               self.selectedDisplay = selection
               self.saveDisplayPreference(selection, list: list)
             }
-            if removedSelection {
+            if decision.releaseAllKeys {
               DispatchQueue.main.async { [weak self] in
                 guard let self, self.isRunActive(run) else { return }
                 self.status = "選択した画面が外れたためメイン画面に切り替えました"
+                self.displayTransitioning = true
               }
             }
-            if shouldSendSelection {
-              try connection.send(.control, ControlMessage.selectDisplay(selection).encoded)
+            if decision.shouldSend {
+              resetInputQueue()
+              DispatchQueue.main.sync { [weak self] in
+                self?.displayTransitioning = true
+              }
+              sendQueue.sync {
+                try? DisplayNegotiation.send(decision, over: connection)
+              }
             }
+            startClipboardPolling(connection: connection, run: run)
           case .bye:
-            throw RemoteError.authenticationFailed
+            throw PeerRequestedDisconnect()
           default:
             throw RemoteError.invalidRecord
           }
         case .video:
+          recordReceivedVideoBytes(payload.count)
           guard let displayPool else { throw RemoteError.invalidRecord }
           let decodeStart = DispatchTime.now().uptimeNanoseconds
           let fragment = try VideoFragment.decode(payload)
@@ -1042,6 +1695,42 @@ final class RemoteSessionModel: ObservableObject {
       socket.close()
       publishDisconnected(error: error, run: run, socket: socket)
     }
+  }
+
+  private func makeHeartbeatTimer(
+    connection: RecordConnection, socket: SocketTransport, run: Int,
+    heartbeat: ConnectionHeartbeat, isMain: Bool, startImmediately: Bool
+  ) -> DispatchSourceTimer {
+    if startImmediately { heartbeat.start() }
+    let timer = DispatchSource.makeTimerSource(queue: connectionQueue)
+    timer.schedule(deadline: .now() + 1, repeating: 1)
+    timer.setEventHandler { [weak self] in
+      guard let self, self.isRunActive(run) else { timer.cancel(); return }
+      if heartbeat.timedOut {
+        socket.close()
+        return
+      }
+      if heartbeat.beginPing() {
+        self.sendQueue.async {
+          defer { heartbeat.finishPing() }
+          do {
+            try connection.send(
+              .control, ControlMessage.ping(DispatchTime.now().uptimeNanoseconds).encoded)
+          } catch {
+            socket.close()
+          }
+        }
+      }
+      if isMain {
+        DispatchQueue.main.async {
+          self.updateReceiveRate()
+          self.updateMainStatisticsIfNeeded()
+          self.logMainStatisticsIfNeeded()
+        }
+      }
+    }
+    timer.resume()
+    return timer
   }
 
   private func currentDisplayList() throws -> DisplayList {
@@ -1117,6 +1806,16 @@ final class RemoteSessionModel: ObservableObject {
       guard let self else { return }
       let elapsed = DispatchTime.now().uptimeNanoseconds &- decodedAt
       self.mainStatistics.recordDisplay(nanoseconds: elapsed)
+      self.inputMetricsLock.lock()
+      let latencyValues = self.inputLatencyLedger.recordDisplay(
+        at: DispatchTime.now().uptimeNanoseconds)
+      let median = self.inputLatencyLedger.median
+      let p95 = self.inputLatencyLedger.p95
+      self.inputMetricsLock.unlock()
+      if !latencyValues.isEmpty {
+        self.inputLatencyMedianText = Self.milliseconds(median)
+        self.inputLatencyP95Text = Self.milliseconds(p95)
+      }
       self.updateMainStatisticsIfNeeded()
       let ackStartedAt = DispatchTime.now().uptimeNanoseconds
       self.sendQueue.async {
@@ -1187,8 +1886,8 @@ final class RemoteSessionModel: ObservableObject {
       guard let self else { return }
       self.mainStatistics.recordFrame(decodeNanoseconds: decodeNanoseconds)
       self.mainDiagnosticReceived += 1
-      self.logMainStatisticsIfNeeded()
       self.updateMainStatisticsIfNeeded()
+      self.logMainStatisticsIfNeeded()
     }
   }
 
@@ -1208,11 +1907,28 @@ final class RemoteSessionModel: ObservableObject {
     let now = DispatchTime.now().uptimeNanoseconds
     guard now &- mainLogWindowStart >= 5_000_000_000 else { return }
     videoLogger.info(
-      "main5s received=\(self.mainDiagnosticReceived, privacy: .public) acked=\(self.mainDiagnosticAcked, privacy: .public)"
+      "main5s received=\(self.mainDiagnosticReceived, privacy: .public) acked=\(self.mainDiagnosticAcked, privacy: .public) fps=\(self.framesPerSecond, privacy: .public) videoMbps=\(self.receiveMegabitsPerSecond, privacy: .public) inputMedian=\(self.inputLatencyMedianText, privacy: .public) inputP95=\(self.inputLatencyP95Text, privacy: .public)"
     )
     mainDiagnosticReceived = 0
     mainDiagnosticAcked = 0
     mainLogWindowStart = now
+  }
+
+  private var pendingSecondaryInputSequence: UInt64?
+
+  private func recordReceivedVideoBytes(_ count: Int) {
+    DispatchQueue.main.async { [weak self] in
+      guard let self else { return }
+      self.receivedVideoBytes &+= UInt64(max(0, count))
+    }
+  }
+
+  private func updateReceiveRate() {
+    let now = DispatchTime.now().uptimeNanoseconds
+    let elapsed = max(1, now &- receiveRateWindowStart)
+    receiveMegabitsPerSecond = Double(receivedVideoBytes) * 8_000 / Double(elapsed)
+    receivedVideoBytes = 0
+    receiveRateWindowStart = now
   }
 
   private func remotePeerName(for key: Data?) -> String? {
@@ -1248,10 +1964,14 @@ final class RemoteSessionModel: ObservableObject {
   }
 
   private func installConnection(
-    _ connection: RecordConnection, socket: SocketTransport, sender: ScreenCaptureSender?, run: Int
+    _ connection: RecordConnection, socket: SocketTransport, sender: ScreenCaptureSender?, run: Int,
+    expectedReconnectGeneration: UInt64? = nil, requireInstalledSocket: Bool = false
   ) -> Bool {
     stateLock.lock()
-    guard isActive, activeRun == run else {
+    guard isActive, activeRun == run,
+      expectedReconnectGeneration == nil || reconnectGeneration == expectedReconnectGeneration,
+      !requireInstalledSocket || socketTransport === socket
+    else {
       stateLock.unlock()
       socket.close()
       return false
@@ -1263,14 +1983,21 @@ final class RemoteSessionModel: ObservableObject {
     return true
   }
 
-  private func installVirtualDisplay(_ display: VirtualDisplay, run: Int) -> Bool {
+  private func installVirtualDisplay(
+    _ display: VirtualDisplay, run: Int, ownerKey: Data? = nil, request: DisplayRequest,
+    socket: SocketTransport? = nil
+  ) -> Bool {
     stateLock.lock()
-    guard isActive, activeRun == run, virtualDisplay == nil else {
+    guard isActive, activeRun == run, virtualDisplay == nil,
+      socket == nil || socketTransport === socket else {
       stateLock.unlock()
       return false
     }
     virtualDisplay = display
     virtualDisplayRun = run
+    virtualDisplayOwnerKey = ownerKey ?? connectedMainKey
+    virtualDisplayRequest = request
+    virtualDisplayGrace = nil
     stateLock.unlock()
     return true
   }
@@ -1280,8 +2007,24 @@ final class RemoteSessionModel: ObservableObject {
     if virtualDisplayRun == run {
       virtualDisplay = nil
       virtualDisplayRun = nil
+      virtualDisplayOwnerKey = nil
+      virtualDisplayRequest = nil
+      virtualDisplayGrace = nil
     }
     stateLock.unlock()
+  }
+
+  private func discardVirtualDisplay(_ display: VirtualDisplay, run: Int) {
+    stateLock.lock()
+    if virtualDisplay === display, virtualDisplayRun == run {
+      virtualDisplay = nil
+      virtualDisplayRun = nil
+      virtualDisplayOwnerKey = nil
+      virtualDisplayRequest = nil
+      virtualDisplayGrace = nil
+    }
+    stateLock.unlock()
+    display.destroy()
   }
 
   private func takeVirtualDisplay(run: Int) -> VirtualDisplay? {
@@ -1291,7 +2034,88 @@ final class RemoteSessionModel: ObservableObject {
     let display = virtualDisplay
     virtualDisplay = nil
     virtualDisplayRun = nil
+    virtualDisplayOwnerKey = nil
+    virtualDisplayRequest = nil
+    virtualDisplayGrace = nil
     return display
+  }
+
+  private func currentVirtualDisplay(run: Int) -> VirtualDisplay? {
+    stateLock.lock()
+    defer { stateLock.unlock() }
+    guard virtualDisplayRun == run else { return nil }
+    return virtualDisplay
+  }
+
+  private func ownsVirtualDisplay(ownerKey: Data, run: Int) -> Bool {
+    stateLock.lock()
+    defer { stateLock.unlock() }
+    return virtualDisplayRun == run && virtualDisplayOwnerKey == ownerKey
+  }
+
+  private func takeReusableVirtualDisplay(
+    ownerKey: Data, request: DisplayRequest, run: Int
+  ) -> VirtualDisplay? {
+    stateLock.lock()
+    defer { stateLock.unlock() }
+    guard isActive, activeRun == run, virtualDisplayRun == run,
+      let grace = virtualDisplayGrace,
+      grace.permitsReuse(
+        by: ownerKey, request: request, at: DispatchTime.now().uptimeNanoseconds)
+    else { return nil }
+    virtualDisplayGrace = nil
+    return virtualDisplay
+  }
+
+  private func scheduleVirtualDisplayExpiry(display: VirtualDisplay, run: Int) {
+    stateLock.lock()
+    let disconnectedAt = DispatchTime.now().uptimeNanoseconds
+    guard let ownerKey = virtualDisplayOwnerKey, let request = virtualDisplayRequest else {
+      stateLock.unlock()
+      return
+    }
+    let grace = VirtualDisplayGrace(
+      ownerKey: ownerKey, request: request, disconnectedAtNanoseconds: disconnectedAt)
+    guard virtualDisplay === display, virtualDisplayRun == run else {
+      stateLock.unlock()
+      return
+    }
+    virtualDisplayGrace = grace
+    stateLock.unlock()
+    scheduleVirtualDisplayExpiry(display: display, run: run, grace: grace)
+  }
+
+  private func scheduleVirtualDisplayExpiry(
+    display: VirtualDisplay, run: Int, grace: VirtualDisplayGrace
+  ) {
+    let now = DispatchTime.now().uptimeNanoseconds
+    let remaining = grace.expiresAtNanoseconds > now
+      ? grace.expiresAtNanoseconds - now : 0
+    DispatchQueue.global(qos: .utility).asyncAfter(
+      deadline: .now() + .nanoseconds(Int(min(remaining, UInt64(Int.max))))
+    ) { [weak self, weak display] in
+      guard let self, let display else { return }
+      let now = DispatchTime.now().uptimeNanoseconds
+      self.stateLock.lock()
+      guard self.virtualDisplay === display, self.virtualDisplayRun == run,
+        self.virtualDisplayGrace == grace
+      else {
+        self.stateLock.unlock()
+        return
+      }
+      if !grace.isExpired(at: now) {
+        self.stateLock.unlock()
+        self.scheduleVirtualDisplayExpiry(display: display, run: run, grace: grace)
+        return
+      }
+      self.virtualDisplay = nil
+      self.virtualDisplayRun = nil
+      self.virtualDisplayOwnerKey = nil
+      self.virtualDisplayRequest = nil
+      self.virtualDisplayGrace = nil
+      self.stateLock.unlock()
+      display.destroy()
+    }
   }
 
   private func installCaptureWait(
@@ -1320,10 +2144,14 @@ final class RemoteSessionModel: ObservableObject {
     stateLock.unlock()
   }
 
-  private func trackSocket(_ socket: SocketTransport, run: Int) -> Bool {
+  private func trackSocket(
+    _ socket: SocketTransport, run: Int, expectedReconnectGeneration: UInt64? = nil
+  ) -> Bool {
     stateLock.lock()
     defer { stateLock.unlock() }
-    guard isActive, activeRun == run else {
+    guard isActive, activeRun == run,
+      expectedReconnectGeneration == nil || reconnectGeneration == expectedReconnectGeneration
+    else {
       socket.close()
       return false
     }
@@ -1342,6 +2170,12 @@ final class RemoteSessionModel: ObservableObject {
     stateLock.unlock()
   }
 
+  private func isInstalledSocket(_ socket: SocketTransport) -> Bool {
+    stateLock.lock()
+    defer { stateLock.unlock() }
+    return socketTransport === socket
+  }
+
   private func currentRun() -> Int {
     stateLock.lock()
     defer { stateLock.unlock() }
@@ -1354,20 +2188,49 @@ final class RemoteSessionModel: ObservableObject {
     return isActive && activeRun == run
   }
 
-  private func publishPeers(_ peers: [DiscoveredPeer], run: Int) {
+  private func isReconnectGenerationCurrent(_ generation: UInt64) -> Bool {
+    stateLock.lock()
+    defer { stateLock.unlock() }
+    return reconnectGeneration == generation
+  }
+
+  private func publishPeers(
+    _ peers: [DiscoveredPeer], run: Int, newlyObservedPeerKey: Data? = nil
+  ) {
     DispatchQueue.main.async { [weak self] in
       guard let self, self.isRunActive(run) else { return }
       self.peers = peers.sorted {
         $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
       }
+      if self.reconnecting, !self.connecting, let last = self.lastPeer,
+        let newlyObservedPeerKey,
+        newlyObservedPeerKey == last.key,
+        let matching = peers.first(where: { $0.key == last.key && $0.ready && $0.versionMatches })
+      {
+        self.connect(to: matching)
+      }
     }
   }
 
-  private func publishConnected(name: String, run: Int) {
+  private func publishConnected(
+    name: String, run: Int, socket: SocketTransport,
+    expectedReconnectGeneration: UInt64? = nil
+  ) {
     DispatchQueue.main.async {
-      guard self.isRunActive(run) else { return }
+      self.stateLock.lock()
+      let isCurrent = self.isActive && self.activeRun == run
+        && self.socketTransport === socket
+        && (expectedReconnectGeneration == nil
+          || self.reconnectGeneration == expectedReconnectGeneration)
+      self.stateLock.unlock()
+      guard isCurrent else { return }
+      self.resetStatistics()
       self.connecting = false
       self.connected = true
+      self.reconnecting = false
+      self.reconnectAttempt = 0
+      self.reconnectWorkItem?.cancel()
+      self.reconnectWorkItem = nil
       self.remoteName = name
       self.status = "接続中"
     }
@@ -1383,6 +2246,7 @@ final class RemoteSessionModel: ObservableObject {
         return
       }
       self.activeSockets.removeValue(forKey: identifier)
+      let intentional = self.intentionalSockets.remove(identifier) != nil
       let isCurrentSocket = self.socketTransport === socket
       guard isCurrentSocket || self.socketTransport == nil && self.connecting else {
         self.stateLock.unlock()
@@ -1393,25 +2257,59 @@ final class RemoteSessionModel: ObservableObject {
         self.socketTransport = nil
       }
       let sender = isCurrentSocket ? self.captureSender : nil
+      let wasEstablished = isCurrentSocket && self.connected
+      let reconnectReason: ReconnectPolicy.Reason
+      if intentional {
+        reconnectReason = .userDisconnect
+      } else if Self.isPeerRequestedDisconnect(error) {
+        reconnectReason = .peerBye
+      } else if let remoteError = error as? RemoteError, remoteError == .versionMismatch {
+        reconnectReason = .versionMismatch
+      } else if let remoteError = error as? RemoteError, remoteError == .authenticationFailed {
+        reconnectReason = .pairingRejected
+      } else {
+        reconnectReason = .unexpected
+      }
+      let shouldReconnect = self.settings.role == .main
+        && ReconnectPolicy.shouldReconnect(
+          reason: reconnectReason,
+          wasEstablished: wasEstablished)
+      if shouldReconnect { self.lastPeer = self.lastPeer ?? self.peers.first(where: { $0.name == self.remoteName }) }
       if isCurrentSocket { self.captureSender = nil }
       let display: VirtualDisplay?
-      if isCurrentSocket, self.virtualDisplayRun == run {
+      if isCurrentSocket, self.virtualDisplayRun == run,
+        self.settings.role != .secondary || intentional
+          || Self.isPeerRequestedDisconnect(error)
+      {
         display = self.virtualDisplay
         self.virtualDisplay = nil
         self.virtualDisplayRun = nil
+        self.virtualDisplayOwnerKey = nil
+        self.virtualDisplayRequest = nil
+        self.virtualDisplayGrace = nil
       } else {
         display = nil
       }
       self.stateLock.unlock()
+      self.stopClipboardPolling()
       sender?.stop()
+      self.inputReplayer.suspend(timestamp: DispatchTime.now().uptimeNanoseconds)
+      self.resetInputQueue()
       display?.destroy()
       self.connected = false
       self.connecting = false
+      self.reconnecting = shouldReconnect
+      self.displayTransitioning = false
       self.remoteName = ""
-      self.surfacePresenter.clear()
-      self.receivedStream = nil
+      self.availableDisplays = []
+      self.selectedDisplay = nil
+      if !shouldReconnect {
+        self.surfacePresenter.clear()
+        self.receivedStream = nil
+      }
       self.resetStatistics()
-      self.status = "切断されました: \(error.localizedDescription)"
+      self.status = shouldReconnect ? "再接続中…" : "切断されました: \(error.localizedDescription)"
+      if shouldReconnect { self.scheduleReconnectAttempt() }
     }
   }
 
@@ -1426,6 +2324,18 @@ final class RemoteSessionModel: ObservableObject {
     senderFPS = 0
     senderLatencyMedianText = "—"
     senderLatencyP95Text = "—"
+    receiveMegabitsPerSecond = 0
+    receivedVideoBytes = 0
+    receiveRateWindowStart = DispatchTime.now().uptimeNanoseconds
+    inputLatencyMedianText = "—"
+    inputLatencyP95Text = "—"
+    inputMetricsLock.lock()
+    inputLatencyLedger.reset()
+    inputMetricsLock.unlock()
+    pendingInputSequenceLock.lock()
+    pendingSecondaryInputSequences.removeAll(keepingCapacity: true)
+    pendingSecondaryInputSequence = nil
+    pendingInputSequenceLock.unlock()
     mainDiagnosticReceived = 0
     mainDiagnosticAcked = 0
     let now = DispatchTime.now().uptimeNanoseconds

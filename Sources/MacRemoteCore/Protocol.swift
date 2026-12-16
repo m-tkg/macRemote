@@ -15,6 +15,9 @@ public enum RemoteError: Error, Equatable {
 
   /// Peer authentication or user approval failed.
   case authenticationFailed
+
+  /// The authenticated peer explicitly requested session shutdown.
+  case peerRequestedDisconnect
 }
 
 /// Current MRM wire protocol version.

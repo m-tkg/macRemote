@@ -1,0 +1,135 @@
+import AppKit
+import ApplicationServices
+import CoreGraphics
+import MacRemoteCore
+
+protocol CGEventPosting {
+  func post(_ event: CGEvent)
+}
+
+struct SystemCGEventPoster: CGEventPosting {
+  func post(_ event: CGEvent) { event.post(tap: .cghidEventTap) }
+}
+
+final class InputReplayer {
+  private let poster: CGEventPosting
+  private let lock = NSRecursiveLock()
+  private var pressed = PressedInputState()
+  private var displayID: CGDirectDisplayID = CGMainDisplayID()
+  private var pixelWidth: UInt32 = 1
+  private var pixelHeight: UInt32 = 1
+  private var isActive = false
+
+  init(poster: CGEventPosting = SystemCGEventPoster()) { self.poster = poster }
+
+  func configure(displayID: CGDirectDisplayID, pixelWidth: UInt32, pixelHeight: UInt32) {
+    lock.lock()
+    defer { lock.unlock() }
+    self.displayID = displayID
+    self.pixelWidth = max(1, pixelWidth)
+    self.pixelHeight = max(1, pixelHeight)
+    isActive = true
+  }
+
+  func suspend(timestamp: UInt64) {
+    lock.lock()
+    defer { lock.unlock() }
+    releaseAllLocked(timestamp: timestamp)
+    isActive = false
+  }
+
+  func replay(_ input: InputEvent) throws {
+    lock.lock()
+    defer { lock.unlock() }
+    guard isActive else { return }
+    if case .allKeysUp = input {
+      releaseAllLocked(timestamp: input.timestamp)
+      return
+    }
+    if case .pointer(_, _, let x, let y, _, _) = input {
+      guard x < pixelWidth, y < pixelHeight else { throw RemoteError.invalidRecord }
+    }
+    guard let event = makeEvent(input) else { return }
+    poster.post(event)
+    pressed.apply(input)
+  }
+
+  func releaseAll(timestamp: UInt64) {
+    lock.lock()
+    defer { lock.unlock() }
+    releaseAllLocked(timestamp: timestamp)
+  }
+
+  private func releaseAllLocked(timestamp: UInt64) {
+    for event in pressed.releaseAll(timestamp: timestamp) {
+      if let cgEvent = makeEvent(event) { poster.post(cgEvent) }
+    }
+  }
+
+  private func makeEvent(_ input: InputEvent) -> CGEvent? {
+    switch input {
+    case .key(_, let code, let isDown, let flags, let isRepeat):
+      guard
+        let event = CGEvent(
+          keyboardEventSource: nil, virtualKey: code,
+          keyDown: isDown)
+      else { return nil }
+      event.setIntegerValueField(.keyboardEventAutorepeat, value: isRepeat ? 1 : 0)
+      event.flags = CGEventFlags(rawValue: flags & InputEvent.allowedModifierFlags)
+      return event
+    case .flagsChanged(_, let code, let isDown, let flags):
+      guard let event = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: isDown) else {
+        return nil
+      }
+      event.type = .flagsChanged
+      event.flags = CGEventFlags(rawValue: flags & InputEvent.allowedModifierFlags)
+      return event
+    case .pointer(_, let kind, let x, let y, let button, let clicks):
+      let bounds = CGDisplayBounds(displayID)
+      let point = CGPoint(
+        x: bounds.minX + CGFloat(x) * bounds.width / CGFloat(pixelWidth),
+        y: bounds.minY + CGFloat(y) * bounds.height / CGFloat(pixelHeight))
+      let type: CGEventType
+      switch kind {
+      case .move: type = .mouseMoved
+      case .leftDown: type = .leftMouseDown
+      case .leftUp: type = .leftMouseUp
+      case .rightDown: type = .rightMouseDown
+      case .rightUp: type = .rightMouseUp
+      case .otherDown: type = .otherMouseDown
+      case .otherUp: type = .otherMouseUp
+      case .leftDrag: type = .leftMouseDragged
+      case .rightDrag: type = .rightMouseDragged
+      case .otherDrag: type = .otherMouseDragged
+      }
+      guard let buttonType = CGMouseButton(rawValue: UInt32(min(button, 2))),
+        let event = CGEvent(
+          mouseEventSource: nil, mouseType: type,
+          mouseCursorPosition: point, mouseButton: buttonType)
+      else { return nil }
+      event.setIntegerValueField(.mouseEventClickState, value: Int64(clicks))
+      event.setIntegerValueField(.mouseEventButtonNumber, value: Int64(button))
+      event.flags = CGEventFlags(rawValue: pressed.modifierFlags)
+      return event
+    case .scroll(_, let deltaX, let deltaY, let precise, let phase, let momentum):
+      guard
+        let event = CGEvent(
+          scrollWheelEvent2Source: nil,
+          units: precise ? .pixel : .line, wheelCount: 2,
+          wheel1: Int32(deltaY), wheel2: Int32(deltaX), wheel3: 0)
+      else { return nil }
+      event.setIntegerValueField(.scrollWheelEventScrollPhase, value: Int64(phase))
+      event.setIntegerValueField(.scrollWheelEventMomentumPhase, value: Int64(momentum))
+      event.setIntegerValueField(.scrollWheelEventIsContinuous, value: precise ? 1 : 0)
+      event.flags = CGEventFlags(rawValue: pressed.modifierFlags)
+      return event
+    case .allKeysUp: return nil
+    }
+  }
+}
+
+func accessibilityInputIsTrusted() -> Bool {
+  AXIsProcessTrustedWithOptions(
+    [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: false]
+      as CFDictionary)
+}

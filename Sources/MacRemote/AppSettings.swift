@@ -21,6 +21,7 @@ struct SessionSettings: Equatable {
   var interfaceName: String
   var compression: TileCompression
   var maximumInFlight: Int
+  var clipboardSharingEnabled: Bool
 }
 
 final class AppSettings: ObservableObject {
@@ -42,12 +43,17 @@ final class AppSettings: ObservableObject {
     didSet { defaults.set(maximumInFlight, forKey: "maximumInFlight") }
   }
 
+  @Published var clipboardSharingEnabled: Bool {
+    didSet { defaults.set(clipboardSharingEnabled, forKey: "clipboardSharingEnabled") }
+  }
+
   var snapshot: SessionSettings {
     SessionSettings(
       role: role,
       interfaceName: interfaceName.trimmingCharacters(in: .whitespacesAndNewlines),
       compression: compression,
-      maximumInFlight: min(3, max(1, maximumInFlight)))
+      maximumInFlight: min(3, max(1, maximumInFlight)),
+      clipboardSharingEnabled: clipboardSharingEnabled)
   }
 
   init(defaults: UserDefaults = .standard) {
@@ -59,5 +65,6 @@ final class AppSettings: ObservableObject {
     compression = TileCompression(rawValue: compressionValue) ?? .none
     let savedMaximum = defaults.object(forKey: "maximumInFlight") as? Int ?? 3
     maximumInFlight = min(3, max(1, savedMaximum))
+    clipboardSharingEnabled = defaults.object(forKey: "clipboardSharingEnabled") as? Bool ?? true
   }
 }

@@ -57,6 +57,7 @@ final class ScreenCaptureSender: NSObject, SCStreamOutput, SCStreamDelegate {
   private let maximumInFlight: Int
   private let onStatistics: (StatisticsSummary, Double) -> Void
   private let onFailure: (Error) -> Void
+  private let onBeforeVideoFrame: (UInt64) -> Void
   private let requestedDisplay: SCDisplay?
   private let requestedDisplayScale: CGFloat?
   private let requestedPixelSize: CGSize?
@@ -100,6 +101,7 @@ final class ScreenCaptureSender: NSObject, SCStreamOutput, SCStreamDelegate {
     requestedDisplayScale: CGFloat? = nil,
     requestedPixelSize: CGSize? = nil,
     initialFrameNumber: UInt32 = 0,
+    onBeforeVideoFrame: @escaping (UInt64) -> Void = { _ in },
     onStatistics: @escaping (StatisticsSummary, Double) -> Void,
     onFailure: @escaping (Error) -> Void
   ) {
@@ -108,6 +110,7 @@ final class ScreenCaptureSender: NSObject, SCStreamOutput, SCStreamDelegate {
     self.maximumInFlight = min(3, max(1, maximumInFlight))
     self.onStatistics = onStatistics
     self.onFailure = onFailure
+    self.onBeforeVideoFrame = onBeforeVideoFrame
     self.requestedDisplay = requestedDisplay
     self.requestedDisplayScale = requestedDisplayScale
     self.requestedPixelSize = requestedPixelSize
@@ -157,11 +160,13 @@ final class ScreenCaptureSender: NSObject, SCStreamOutput, SCStreamDelegate {
         configuration.height = pixelHeight
         configuration.pixelFormat = kCVPixelFormatType_32BGRA
         configuration.colorSpaceName = CGColorSpace.displayP3
-        configuration.showsCursor = true
+        configuration.showsCursor = false
         let reportedRefresh = mode?.refreshRate ?? 0
         let refresh = reportedRefresh > 0 ? reportedRefresh : 60
         setCaptureScale(CGFloat(pixelWidth) / max(CGFloat(display.width), 1))
-        let timescale = max(1, Int32(refresh.rounded()))
+        let legacyCadence = UserDefaults.standard.bool(forKey: "macRemoteLegacyCaptureCadence")
+        let timescale = CaptureCadence.minimumIntervalTimescale(
+          refreshHz: refresh, legacy: legacyCadence)
         configuration.minimumFrameInterval = CMTime(value: 1, timescale: timescale)
         configuration.queueDepth = 5
         let streamStart = try StreamStart(
@@ -170,7 +175,7 @@ final class ScreenCaptureSender: NSObject, SCStreamOutput, SCStreamDelegate {
           try connection.send(.control, ControlMessage.streamStart(streamStart).encoded)
         }
         self.logger.info(
-          "capture minimumFrameInterval=\(configuration.minimumFrameInterval.seconds, privacy: .public)s queueDepth=\(configuration.queueDepth, privacy: .public) displayRefreshHz=\(refresh, privacy: .public) reportedRefreshHz=\(reportedRefresh, privacy: .public) pixelWidth=\(pixelWidth, privacy: .public) pixelHeight=\(pixelHeight, privacy: .public)"
+          "capture minimumFrameInterval=\(configuration.minimumFrameInterval.seconds, privacy: .public)s queueDepth=\(configuration.queueDepth, privacy: .public) legacyCadence=\(legacyCadence, privacy: .public) displayRefreshHz=\(refresh, privacy: .public) reportedRefreshHz=\(reportedRefresh, privacy: .public) pixelWidth=\(pixelWidth, privacy: .public) pixelHeight=\(pixelHeight, privacy: .public)"
         )
 
         let stream = SCStream(filter: filter, configuration: configuration, delegate: self)
@@ -431,6 +436,7 @@ final class ScreenCaptureSender: NSObject, SCStreamOutput, SCStreamDelegate {
       sendQueue.async { [weak self] in
         guard let self else { return }
         do {
+          self.onBeforeVideoFrame(frame.captureTime)
           for fragment in fragments {
             try self.connection.send(.video, fragment.encoded)
           }

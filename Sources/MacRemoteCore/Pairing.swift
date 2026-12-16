@@ -32,7 +32,8 @@ public enum Pairing {
     peerNameForKey: ((Data) -> String?)? = nil,
     expectedPeerKey: Data? = nil,
     service: String = "com.mtkg.macRemote.peer",
-    identityStore: IdentityStoreProtocol = IdentityStoreProvider.current
+    identityStore: IdentityStoreProtocol = IdentityStoreProvider.current,
+    onAuthenticatedPeerKey: ((Data) -> Void)? = nil
   ) throws -> (RecordConnection, String) {
     do {
       let (localHello, ephemeralPrivateKey) = try identity.makeHello()
@@ -87,6 +88,7 @@ public enum Pairing {
           service: service,
           identityStore: identityStore)
       }
+      onAuthenticatedPeerKey?(remoteHello.staticKey)
       return (connection, keys.sas)
     } catch {
       socket.close()

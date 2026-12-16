@@ -42,6 +42,8 @@ public enum ControlMessage: Equatable {
   case notice(String)
   case displayList(DisplayList)
   case selectDisplay(DisplaySelection)
+  case inputApplied(UInt64)
+  case inputSequence(UInt64)
 
   /// Encodes a control packet as its type byte followed by its payload.
   public var encoded: Data {
@@ -94,6 +96,12 @@ public enum ControlMessage: Equatable {
     case .selectDisplay(let selection):
       data = Data([15])
       data.append(selection.encoded)
+    case .inputApplied(let sequence):
+      data = Data([16])
+      data.appendUInt64(sequence)
+    case .inputSequence(let sequence):
+      data = Data([17])
+      data.appendUInt64(sequence)
     }
     return data
   }
@@ -148,6 +156,10 @@ public enum ControlMessage: Equatable {
       return .displayList(try DisplayList.decode(Data(bytes.dropFirst())))
     case 15:
       return .selectDisplay(try DisplaySelection.decode(Data(bytes.dropFirst())))
+    case 16 where bytes.count == 9:
+      return .inputApplied(readUInt64(bytes, at: 1))
+    case 17 where bytes.count == 9:
+      return .inputSequence(readUInt64(bytes, at: 1))
     default:
       throw RemoteError.invalidRecord
     }
