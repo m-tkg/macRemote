@@ -30,6 +30,15 @@ public enum ControlMessage: Equatable {
   /// Returns the number of video payload bytes received.
   case throughputBytes(UInt64)
 
+  /// Announces the dimensions and fixed pixel format of a screen stream.
+  case streamStart(StreamStart)
+
+  /// Acknowledges that a complete video frame was displayed.
+  case frameAck(UInt32)
+
+  /// Reports the sender's capture-to-acknowledgement interval.
+  case videoStatistics(fpsMilli: UInt32, medianNanoseconds: UInt64, p95Nanoseconds: UInt64)
+
   /// Encodes a control packet as its type byte followed by its payload.
   public var encoded: Data {
     var data: Data
@@ -56,6 +65,17 @@ public enum ControlMessage: Equatable {
     case .throughputBytes(let count):
       data = Data([8])
       data.appendUInt64(count)
+    case .streamStart(let start):
+      data = Data([9])
+      data.append(start.encoded)
+    case .frameAck(let frame):
+      data = Data([10])
+      data.appendBE(frame)
+    case .videoStatistics(let fpsMilli, let medianNanoseconds, let p95Nanoseconds):
+      data = Data([11])
+      data.appendBE(fpsMilli)
+      data.appendUInt64(medianNanoseconds)
+      data.appendUInt64(p95Nanoseconds)
     }
     return data
   }
@@ -90,6 +110,15 @@ public enum ControlMessage: Equatable {
       return .throughputEnd
     case 8 where bytes.count == 9:
       return .throughputBytes(readUInt64(bytes, at: 1))
+    case 9:
+      return .streamStart(try StreamStart.decode(Data(bytes.dropFirst())))
+    case 10 where bytes.count == 5:
+      return .frameAck(readUInt32(bytes, at: 1))
+    case 11 where bytes.count == 21:
+      return .videoStatistics(
+        fpsMilli: readUInt32(bytes, at: 1),
+        medianNanoseconds: readUInt64(bytes, at: 5),
+        p95Nanoseconds: readUInt64(bytes, at: 13))
     default:
       throw RemoteError.invalidRecord
     }
@@ -98,4 +127,8 @@ public enum ControlMessage: Equatable {
 
 private func readUInt64(_ bytes: [UInt8], at offset: Int) -> UInt64 {
   bytes[offset..<offset + 8].reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+}
+
+private func readUInt32(_ bytes: [UInt8], at offset: Int) -> UInt32 {
+  bytes[offset..<offset + 4].reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
 }

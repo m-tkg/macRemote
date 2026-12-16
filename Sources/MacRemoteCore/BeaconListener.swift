@@ -40,17 +40,23 @@ public final class BeaconListener {
 
   deinit {
     close()
+    Darwin.close(descriptor)
   }
 
   /// Receives one validated beacon, or returns nil when this call's deadline expires.
   public func receiveNext(timeout: TimeInterval) throws -> (Beacon, String)? {
     let deadline = ProcessInfo.processInfo.systemUptime + max(0, timeout)
     while true {
+      closeLock.lock()
+      let closed = isClosed
+      closeLock.unlock()
+      if closed { return nil }
       let remaining = deadline - ProcessInfo.processInfo.systemUptime
       guard remaining > 0 else { return nil }
       guard let datagram = try receiveDatagram(timeout: remaining) else { return nil }
-      guard interface.accepts(
-        sourceInterfaceIndex: datagram.interfaceIndex, sourceAddress: datagram.sourceAddress),
+      guard
+        interface.accepts(
+          sourceInterfaceIndex: datagram.interfaceIndex, sourceAddress: datagram.sourceAddress),
         let address = ipv4String(datagram.sourceAddress)
       else { continue }
       guard
@@ -78,6 +84,10 @@ public final class BeaconListener {
         if pollError == EINTR { continue }
         throw NSError(domain: NSPOSIXErrorDomain, code: Int(pollError))
       }
+      closeLock.lock()
+      let wasClosed = isClosed
+      closeLock.unlock()
+      if wasClosed { return nil }
 
       var bytes = [UInt8](repeating: 0, count: 1025)
       var source = sockaddr_in()
@@ -172,7 +182,7 @@ public final class BeaconListener {
     defer { closeLock.unlock() }
     guard !isClosed else { return }
     isClosed = true
-    Darwin.close(descriptor)
+    _ = shutdown(descriptor, SHUT_RDWR)
   }
 }
 

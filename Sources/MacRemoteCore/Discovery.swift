@@ -51,28 +51,34 @@ public struct Discovery {
   public static func decodeBeacon(
     _ data: Data, ownKey: Data?, sourceIsLocal: Bool
   ) throws -> Beacon {
-    let bytes = Data(Array(data))
-    guard bytes.count <= 1024 else {
+    guard data.count <= 1024 else {
       throw RemoteError.invalidBeacon
     }
-    let beacon = try JSONDecoder().decode(Beacon.self, from: bytes)
+    let beacon = try JSONDecoder().decode(Beacon.self, from: data)
     try beacon.validate(ownKey: ownKey, sourceIsLocal: sourceIsLocal)
     return beacon
   }
 
   /// Sends one beacon to the selected interface's broadcast address.
-  public static func broadcast(_ data: Data, interface: LinkInterface) throws {
+  public static func broadcast(
+    _ data: Data,
+    interface: LinkInterface,
+    port: UInt16 = Discovery.port,
+    destinationAddress: String? = nil
+  ) throws {
     let descriptor = try makeSocket(interface: interface)
     defer { Darwin.close(descriptor) }
 
-    guard let broadcastAddress = interface.broadcastIPv4Address() else {
+    guard let broadcastAddress = destinationAddress ?? interface.broadcastIPv4Address() else {
       throw NSError(domain: NSPOSIXErrorDomain, code: Int(ENETUNREACH))
     }
     var address = sockaddr_in()
     address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
     address.sin_family = sa_family_t(AF_INET)
     address.sin_port = port.bigEndian
-    address.sin_addr = in_addr(s_addr: inet_addr(broadcastAddress))
+    guard inet_pton(AF_INET, broadcastAddress, &address.sin_addr) == 1 else {
+      throw RemoteError.invalidBeacon
+    }
 
     let sent = data.withUnsafeBytes { buffer in
       withUnsafePointer(to: &address) { pointer in

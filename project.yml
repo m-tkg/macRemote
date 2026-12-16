@@ -33,6 +33,9 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.mtkg.macRemote
         GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_NSScreenCaptureUsageDescription: macRemote はSecondaryの画面をMainへ転送します。
+        INFOPLIST_KEY_NSLocalNetworkUsageDescription: 同じネットワーク上のmacRemoteを検索して接続します。
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.utilities
   mrprobe:
     configFiles:
       Debug: Config/Base.xcconfig
@@ -55,6 +58,7 @@ targets:
     sources: [Tests/MacRemoteCoreTests]
     dependencies:
       - target: MacRemoteCore
+      - target: MacRemote
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.mtkg.macRemote.tests

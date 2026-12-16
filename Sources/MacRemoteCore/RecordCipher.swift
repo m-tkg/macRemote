@@ -19,6 +19,10 @@ public enum RecordChannel: UInt8 {
 
 /// Encrypts and authenticates framed AES-GCM records with directional counters.
 public final class RecordCipher {
+  /// Maximum encrypted record plaintext, including its one-byte channel identifier.
+  public static let maximumPlaintextBytes = 4 * 1024 * 1024
+  /// Maximum channel payload after reserving one byte for the channel identifier.
+  public static let maximumPayloadBytes = maximumPlaintextBytes - 1
   private let sendKey: SymmetricKey
   private let receiveKey: SymmetricKey
   private var sendCount: UInt64 = 0
@@ -36,7 +40,7 @@ public final class RecordCipher {
   public func seal(channel: RecordChannel, payload: Data) throws -> Data {
     sendLock.lock()
     defer { sendLock.unlock() }
-    guard payload.count + 1 <= 4 * 1024 * 1024 else {
+    guard payload.count <= Self.maximumPayloadBytes else {
       throw RemoteError.invalidRecord
     }
 
@@ -57,22 +61,24 @@ public final class RecordCipher {
     receiveLock.lock()
     defer { receiveLock.unlock() }
 
-    let bytes = Array(data)
-    guard bytes.count >= 21, bytes.count <= 4 * 1024 * 1024 + 20 else {
+    guard data.count >= 21, data.count <= Self.maximumPlaintextBytes + 20 else {
       throw RemoteError.invalidRecord
     }
-    let length =
-      UInt32(bytes[0]) << 24
-      | UInt32(bytes[1]) << 16
-      | UInt32(bytes[2]) << 8
-      | UInt32(bytes[3])
-    guard Int(length) == bytes.count - 4 else {
+    let length: UInt32 = data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) -> UInt32 in
+      let a = UInt32(bytes[0]) << 24
+      let b = UInt32(bytes[1]) << 16
+      let c = UInt32(bytes[2]) << 8
+      let d = UInt32(bytes[3])
+      return a | b | c | d
+    }
+    guard Int(length) == data.count - 4 else {
       throw RemoteError.invalidRecord
     }
 
-    let tagStart = bytes.count - 16
-    let ciphertext = Data(bytes[4..<tagStart])
-    let tag = Data(bytes[tagStart..<bytes.count])
+    let tagStart = data.count - 16
+    let recordStart = data.startIndex
+    let ciphertext = data[(recordStart + 4)..<(recordStart + tagStart)]
+    let tag = data[(recordStart + tagStart)..<data.endIndex]
     let box = try AES.GCM.SealedBox(
       nonce: nonce(receiveCount), ciphertext: ciphertext, tag: tag)
     let plaintext = try AES.GCM.open(box, using: receiveKey)
@@ -82,7 +88,7 @@ public final class RecordCipher {
       throw RemoteError.invalidRecord
     }
     receiveCount &+= 1
-    return (channel, Data(plaintext.dropFirst()))
+    return (channel, plaintext.dropFirst())
   }
 
   private func nonce(_ counter: UInt64) -> AES.GCM.Nonce {

@@ -44,6 +44,7 @@ public final class SocketTransport {
 
   deinit {
     close()
+    Darwin.close(descriptor)
   }
 
   /// Applies interface binding, TCP_NODELAY, SO_NOSIGPIPE, and keepalive settings.
@@ -96,23 +97,64 @@ public final class SocketTransport {
 
   /// Reads exactly the requested number of bytes from the stream.
   public func receiveExactly(_ length: Int) throws -> Data {
-    var result = Data()
-    result.reserveCapacity(length)
-    while result.count < length {
-      var buffer = [UInt8](repeating: 0, count: length - result.count)
-      let count = recv(descriptor, &buffer, buffer.count, 0)
-      if count < 0 {
-        if errno == EINTR {
-          continue
+    guard length >= 0 else { throw RemoteError.invalidRecord }
+    var result = Data(count: length)
+    try result.withUnsafeMutableBytes { buffer in
+      guard let baseAddress = buffer.baseAddress else { return }
+      var received = 0
+      while received < length {
+        let count = recv(descriptor, baseAddress.advanced(by: received), length - received, 0)
+        if count < 0 {
+          if errno == EINTR { continue }
+          throw socketError(errno)
         }
-        throw socketError(errno)
+        guard count > 0 else { throw socketError(ECONNRESET) }
+        received += count
       }
-      guard count > 0 else {
-        throw socketError(ECONNRESET)
-      }
-      result.append(contentsOf: buffer.prefix(count))
     }
     return result
+  }
+
+  func receiveFramedRecord() throws -> Data {
+    var header = [UInt8](repeating: 0, count: 4)
+    try header.withUnsafeMutableBytes { buffer in
+      guard let baseAddress = buffer.baseAddress else { throw RemoteError.invalidRecord }
+      var received = 0
+      while received < 4 {
+        let count = recv(descriptor, baseAddress.advanced(by: received), 4 - received, 0)
+        if count < 0 {
+          if errno == EINTR { continue }
+          throw socketError(errno)
+        }
+        guard count > 0 else { throw socketError(ECONNRESET) }
+        received += count
+      }
+    }
+    let length = Int(
+      UInt32(header[0]) << 24 | UInt32(header[1]) << 16
+        | UInt32(header[2]) << 8 | UInt32(header[3]))
+    guard length >= 17, length <= RecordCipher.maximumPlaintextBytes + 16 else {
+      throw RemoteError.invalidRecord
+    }
+    var record = Data(count: length + 4)
+    try record.withUnsafeMutableBytes { buffer in
+      guard let baseAddress = buffer.baseAddress else { throw RemoteError.invalidRecord }
+      header.withUnsafeBytes { headerBytes in
+        memcpy(baseAddress, headerBytes.baseAddress!, 4)
+      }
+      var received = 0
+      while received < length {
+        let count = recv(
+          descriptor, baseAddress.advanced(by: 4 + received), length - received, 0)
+        if count < 0 {
+          if errno == EINTR { continue }
+          throw socketError(errno)
+        }
+        guard count > 0 else { throw socketError(ECONNRESET) }
+        received += count
+      }
+    }
+    return record
   }
 
   /// Writes one plaintext Hello message to the socket.
@@ -133,7 +175,18 @@ public final class SocketTransport {
       return
     }
     isClosed = true
-    Darwin.close(descriptor)
+    _ = shutdown(descriptor, SHUT_RDWR)
+  }
+
+  /// Checks for an orderly peer close without consuming pending bytes.
+  public func isPeerDisconnected() -> Bool {
+    closeLock.lock()
+    defer { closeLock.unlock() }
+    guard !isClosed else { return true }
+    var byte: UInt8 = 0
+    let result = recv(descriptor, &byte, 1, MSG_PEEK | MSG_DONTWAIT)
+    if result == 0 { return true }
+    return result < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR
   }
 
   /// Opens a bound TCP connection to an IPv4 peer.

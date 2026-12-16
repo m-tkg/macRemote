@@ -23,18 +23,7 @@ public final class RecordConnection {
   /// Reads, validates, and decrypts one framed record, closing on any malformed packet.
   public func receive() throws -> (RecordChannel, Data) {
     do {
-      let header = try socket.receiveExactly(4)
-      let bytes = Array(header)
-      let length =
-        UInt32(bytes[0]) << 24
-        | UInt32(bytes[1]) << 16
-        | UInt32(bytes[2]) << 8
-        | UInt32(bytes[3])
-      guard length >= 17, length <= 4 * 1024 * 1024 + 16 else {
-        throw RemoteError.invalidRecord
-      }
-      let payload = try socket.receiveExactly(Int(length))
-      return try cipher.open(header + payload)
+      return try cipher.open(socket.receiveFramedRecord())
     } catch {
       socket.close()
       throw error

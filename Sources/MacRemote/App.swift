@@ -1,13 +1,222 @@
 import MacRemoteCore
 import SwiftUI
 
-@main struct MacRemoteApp: App {
+@main
+struct MacRemoteApp: App {
+  @StateObject private var settings = AppSettings()
+  @StateObject private var model = RemoteSessionModel()
+
   var body: some Scene {
     WindowGroup {
-      VStack(spacing: 12) {
-        Text("macRemote").font(.title)
-        Text("通信の準備ができました").foregroundStyle(.secondary)
-      }.padding(32).frame(minWidth: 320, minHeight: 180)
+      MainWindow(settings: settings, model: model)
+        .frame(minWidth: 780, minHeight: 540)
+        .onAppear {
+          model.start(settings: settings.snapshot)
+        }
+        .onChange(of: settings.role) { _, _ in
+          model.restart(settings: settings.snapshot)
+        }
+        .onChange(of: settings.compression) { _, _ in
+          model.restart(settings: settings.snapshot)
+        }
+        .onChange(of: settings.maximumInFlight) { _, _ in
+          model.restart(settings: settings.snapshot)
+        }
+        .sheet(isPresented: model.approvalPresented) {
+          if let sas = model.approvalSAS {
+            PairingApprovalView(sas: sas) { approved in
+              model.resolveApproval(approved)
+            }
+          }
+        }
     }
+    .commands {
+      CommandMenu("表示") {
+        Button(model.overlayVisible ? "状態表示を隠す" : "状態表示を表示") {
+          model.overlayVisible.toggle()
+        }
+        .keyboardShortcut("i", modifiers: [.command, .option])
+      }
+    }
+  }
+}
+
+private struct MainWindow: View {
+  @ObservedObject var settings: AppSettings
+  @ObservedObject var model: RemoteSessionModel
+
+  var body: some View {
+    VStack(spacing: 0) {
+      SettingsPanel(settings: settings, model: model)
+      Divider()
+      Group {
+        if model.settings.role == .main, model.connected {
+          RemoteDisplay(model: model)
+        } else if model.settings.role == .main {
+          PeerList(model: model)
+        } else {
+          SecondaryStatus(model: model)
+        }
+      }
+      .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+  }
+}
+
+private struct SettingsPanel: View {
+  @ObservedObject var settings: AppSettings
+  @ObservedObject var model: RemoteSessionModel
+
+  var body: some View {
+    HStack(alignment: .center, spacing: 18) {
+      VStack(alignment: .leading, spacing: 8) {
+        Text("macRemote").font(.title2.bold())
+        Picker("役割", selection: $settings.role) {
+          ForEach(DeviceRole.allCases) { role in
+            Text(role.title).tag(role)
+          }
+        }
+        .pickerStyle(.segmented)
+        .frame(width: 230)
+      }
+
+      VStack(alignment: .leading, spacing: 8) {
+        Text("インターフェース")
+        TextField("bridge0", text: $settings.interfaceName)
+          .textFieldStyle(.roundedBorder)
+          .frame(width: 130)
+          .onSubmit { model.restart(settings: settings.snapshot) }
+      }
+
+      VStack(alignment: .leading, spacing: 8) {
+        Text("圧縮")
+        Picker("圧縮", selection: $settings.compression) {
+          Text("none").tag(TileCompression.none)
+          Text("lz4").tag(TileCompression.lz4)
+        }
+        .labelsHidden()
+        .frame(width: 100)
+      }
+
+      VStack(alignment: .leading, spacing: 8) {
+        Text("ACK上限")
+        Stepper("\(settings.maximumInFlight)", value: $settings.maximumInFlight, in: 1...3)
+          .frame(width: 110)
+      }
+
+      if settings.role == .secondary {
+        VStack(alignment: .leading, spacing: 8) {
+          Text("画面収録")
+          Button(model.screenPermissionGranted ? "許可済み" : "許可を確認") {
+            model.requestScreenPermission()
+          }
+          .disabled(model.screenPermissionGranted)
+        }
+      }
+      Spacer(minLength: 0)
+    }
+    .padding(16)
+    .background(.bar)
+  }
+}
+
+private struct PeerList: View {
+  @ObservedObject var model: RemoteSessionModel
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 14) {
+      HStack {
+        Text("接続先").font(.title3.bold())
+        Spacer()
+        Text(model.status).foregroundStyle(.secondary)
+      }
+      if model.peers.isEmpty {
+        ContentUnavailableView(
+          "Secondaryを検索中",
+          systemImage: "display.2",
+          description: Text("同じネットワーク上でSecondaryを起動してください。"))
+      } else {
+        List(model.peers) { peer in
+          HStack {
+            VStack(alignment: .leading, spacing: 4) {
+              Text(peer.name).font(.headline)
+              Text(
+                peer.versionMatches
+                  ? "\(peer.address) • \(peer.interfaceName)"
+                  : "\(peer.address) • バージョン不一致"
+              )
+              .font(.caption)
+              .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button("接続") {
+              model.connect(to: peer)
+            }
+            .disabled(model.connecting || !peer.ready || !peer.versionMatches)
+          }
+          .padding(.vertical, 4)
+        }
+      }
+    }
+    .padding(20)
+  }
+}
+
+private struct SecondaryStatus: View {
+  @ObservedObject var model: RemoteSessionModel
+
+  var body: some View {
+    VStack(spacing: 14) {
+      Image(systemName: "display")
+        .font(.system(size: 48))
+        .foregroundStyle(.secondary)
+      Text(model.connected ? "接続中: \(model.remoteName)" : "Secondary待機中")
+        .font(.title2.bold())
+      Text(model.status).foregroundStyle(.secondary)
+      if model.connected {
+        StatusOverlay(model: model)
+      }
+    }
+    .frame(maxWidth: .infinity, maxHeight: .infinity)
+  }
+}
+
+private struct RemoteDisplay: View {
+  @ObservedObject var model: RemoteSessionModel
+
+  var body: some View {
+    ZStack(alignment: .bottomTrailing) {
+      RemoteDisplaySurface(presenter: model.surfacePresenter)
+        .aspectRatio(model.aspectRatio, contentMode: .fit)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(.black)
+      if model.overlayVisible {
+        StatusOverlay(model: model)
+          .padding(10)
+      }
+    }
+  }
+}
+
+private struct StatusOverlay: View {
+  @ObservedObject var model: RemoteSessionModel
+
+  var body: some View {
+    VStack(alignment: .trailing, spacing: 3) {
+      Text(model.status)
+      Text(model.remoteName.isEmpty ? "相手を待っています" : model.remoteName)
+      Text(String(format: "%.1f fps", model.framesPerSecond))
+      Text("表示→ACK送信 中央値 \(model.latencyMedianText) / p95 \(model.latencyP95Text)")
+      if model.settings.role == .main {
+        Text("復号 中央値 \(model.decodeMedianText) / p95 \(model.decodeP95Text)")
+        Text("表示 中央値 \(model.displayMedianText) / p95 \(model.displayP95Text)")
+        Text(String(format: "送信側 %.1f fps", model.senderFPS))
+        Text("送信 ACK 中央値 \(model.senderLatencyMedianText) / p95 \(model.senderLatencyP95Text)")
+      }
+    }
+    .font(.system(size: 11, design: .rounded))
+    .foregroundStyle(.white)
+    .padding(8)
+    .background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 7))
   }
 }

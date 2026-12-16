@@ -1,3 +1,4 @@
+import Compression
 import CryptoKit
 import Darwin
 import XCTest
@@ -5,6 +6,724 @@ import XCTest
 @testable import MacRemoteCore
 
 final class CoreTests: XCTestCase {
+
+  func testVideoStreamControlAndFragmentRoundTrip() throws {
+    let start = try StreamStart(width: 129, height: 65, compression: .lz4)
+    XCTAssertEqual(
+      try ControlMessage.decode(ControlMessage.streamStart(start).encoded), .streamStart(start))
+    XCTAssertEqual(try ControlMessage.decode(ControlMessage.frameAck(42).encoded), .frameAck(42))
+    let f = VideoFragment(
+      frame: 9, index: 0, isLast: true, captureTimeNanoseconds: 123,
+      tiles: [TileRecord(index: 2, compression: .none, bytes: Data([1, 2, 3]))])
+    XCTAssertEqual(try VideoFragment.decode(f.encoded), f)
+    XCTAssertEqual(f.tileCount, 1)
+    XCTAssertThrowsError(try VideoFragment.decode(Data(f.encoded.dropLast())))
+  }
+
+  func testMalformedVideoFragmentTailsAreRejectedBeforeReadingHeader() throws {
+    let header = VideoFragment(
+      frame: 1, index: 0, isLast: true, captureTimeNanoseconds: 0, tiles: []
+    ).encoded
+    for tailLength in 1...8 {
+      XCTAssertThrowsError(
+        try VideoFragment.decode(header + Data(repeating: 0, count: tailLength)))
+    }
+  }
+
+  func testVideoFragmentRejectsRecordPayloadOverCipherLimit() throws {
+    let fragment = VideoFragment(
+      frame: 1, index: 0, isLast: true, captureTimeNanoseconds: 0, tiles: []
+    ).encoded
+    XCTAssertThrowsError(try VideoFragment.decode(Data(repeating: 0, count: 4 * 1024 * 1024)))
+    XCTAssertLessThanOrEqual(fragment.count, 4 * 1024 * 1024 - 1)
+  }
+
+  func testLZ4DecoderRejectsExpandedTileLargerThanEdgeTile() throws {
+    let raw = Data(repeating: 7, count: 64 * 64 * 4)
+    var encoded = [UInt8](repeating: 0, count: raw.count)
+    let encodedCount = raw.withUnsafeBytes { source in
+      compression_encode_buffer(
+        &encoded, encoded.count, source.bindMemory(to: UInt8.self).baseAddress!, raw.count,
+        nil, COMPRESSION_LZ4)
+    }
+    XCTAssertGreaterThan(encodedCount, 0)
+    let decoder = try TileDecoder(width: 32, height: 32)
+    var output = [UInt8](repeating: 0, count: 32 * 32 * 4)
+    let fragment = VideoFragment(
+      frame: 1, index: 0, isLast: true, captureTimeNanoseconds: 0,
+      tiles: [TileRecord(index: 0, compression: .lz4, bytes: Data(encoded.prefix(encodedCount)))])
+    XCTAssertThrowsError(
+      try output.withUnsafeMutableBytes {
+        try decoder.apply(fragment, to: $0.baseAddress!, bytesPerRow: 128, bufferID: 0)
+      })
+    let valid = VideoFragment(
+      frame: 1, index: 0, isLast: true, captureTimeNanoseconds: 0,
+      tiles: [
+        TileRecord(index: 0, compression: .none, bytes: Data(repeating: 3, count: 32 * 32 * 4))
+      ])
+    let completed = try output.withUnsafeMutableBytes {
+      try decoder.apply(valid, to: $0.baseAddress!, bytesPerRow: 128, bufferID: 0)
+    }
+    XCTAssertEqual(completed, 1)
+    XCTAssertEqual(output.first, 3)
+  }
+
+  func testDecoderRejectsFragmentIndexWrapBeforeMutation() throws {
+    let decoder = try TileDecoder(width: 1, height: 1)
+    var output = [UInt8](repeating: 0, count: 4)
+    for index in 0..<UInt16.max {
+      let fragment = VideoFragment(
+        frame: 1, index: index, isLast: false, captureTimeNanoseconds: 0, tiles: [])
+      _ = try output.withUnsafeMutableBytes {
+        try decoder.apply(fragment, to: $0.baseAddress!, bytesPerRow: 4, bufferID: 0)
+      }
+    }
+    let wrapped = VideoFragment(
+      frame: 1, index: UInt16.max, isLast: false, captureTimeNanoseconds: 0, tiles: [])
+    XCTAssertThrowsError(
+      try output.withUnsafeMutableBytes {
+        try decoder.apply(wrapped, to: $0.baseAddress!, bytesPerRow: 4, bufferID: 0)
+      })
+  }
+
+  func testDecoderRejectsSynchronizeDuringIncompleteFrame() throws {
+    let decoder = try TileDecoder(width: 64, height: 64)
+    let fragment = VideoFragment(
+      frame: 1, index: 0, isLast: false, captureTimeNanoseconds: 0,
+      tiles: [
+        TileRecord(index: 0, compression: .none, bytes: Data(repeating: 5, count: 64 * 64 * 4))
+      ])
+    var first = [UInt8](repeating: 0, count: 64 * 64 * 4)
+    var second = first
+    _ = try first.withUnsafeMutableBytes {
+      try decoder.apply(fragment, to: $0.baseAddress!, bytesPerRow: 256, bufferID: 0)
+    }
+    XCTAssertThrowsError(
+      try first.withUnsafeBytes { source in
+        try second.withUnsafeMutableBytes { target in
+          try decoder.synchronize(
+            bufferID: 1, from: source.baseAddress!, sourceBytesPerRow: 256,
+            to: target.baseAddress!, targetBytesPerRow: 256)
+        }
+      })
+  }
+
+  func testUnchangedFrameDoesNotConsumeAckWindow() throws {
+    let width = 64
+    let rowBytes = width * 4
+    let source = [UInt8](repeating: 0, count: rowBytes * 64)
+    let encoder = try TileEncoder(width: width, height: 64, bytesPerRow: rowBytes)
+    _ = try source.withUnsafeBytes {
+      try encoder.encode(
+        baseAddress: $0.baseAddress!, frame: 1, captureTimeNanoseconds: 1,
+        nowNanoseconds: 2_000_000_000)
+    }
+    let unchanged = try source.withUnsafeBytes {
+      try encoder.encode(
+        baseAddress: $0.baseAddress!, frame: 2, captureTimeNanoseconds: 2,
+        nowNanoseconds: 2_000_000_001)
+    }
+    XCTAssertTrue(unchanged.isEmpty)
+    var flow = FrameFlowController<Int>(maximumInFlight: 1)
+    XCTAssertEqual(flow.offer(1, number: 1, now: 10), 1)
+    XCTAssertNil(flow.offer(2, number: 2, now: 20))
+    XCTAssertEqual(flow.cancelUnsent(1)?.frame, 2)
+    XCTAssertEqual(flow.acknowledge(2)?.sentAt, 20)
+  }
+
+  func testFrameFlowNormalizesEmptyDirtyRectsAndReturnsThemWithAck() {
+    var flow = FrameFlowController<Int>(maximumInFlight: 1)
+    XCTAssertEqual(flow.offer(1, number: 1, now: 10), 1)
+    XCTAssertNil(flow.offer(2, number: 2, now: 20, dirtyRects: []))
+    XCTAssertNil(
+      flow.offer(3, number: 3, now: 30, dirtyRects: [CGRect(x: 1, y: 1, width: 1, height: 1)]))
+    let released = flow.acknowledge(1)
+    XCTAssertEqual(released?.pendingFrame?.frame, 3)
+    XCTAssertNil(released?.pendingFrame?.dirtyRects)
+    XCTAssertNil(flow.acknowledge(1))
+    XCTAssertNil(flow.offer(4, number: 3, now: 40))
+  }
+
+  func testFrameFlowNormalizesExcessiveDirtyRectanglesToFullScan() {
+    var flow = FrameFlowController<Int>(maximumInFlight: 1)
+    XCTAssertEqual(flow.offer(1, number: 1, now: 10), 1)
+    XCTAssertNil(
+      flow.offer(2, number: 2, now: 20, dirtyRects: [CGRect](repeating: .zero, count: 4097)))
+    let acknowledged = flow.acknowledge(1)
+    XCTAssertNil(acknowledged?.pendingFrame?.dirtyRects)
+  }
+
+  func testRawEncoderSplitsFullFrameIntoBoundedFragments() throws {
+    let width = 3024
+    let height = 1964
+    let rowBytes = width * 4
+    let pixels = [UInt8](repeating: 0x7f, count: rowBytes * height)
+    let encoder = try TileEncoder(width: width, height: height, bytesPerRow: rowBytes)
+    let fragments = try pixels.withUnsafeBytes {
+      try encoder.encode(
+        baseAddress: $0.baseAddress!, frame: 1, captureTimeNanoseconds: 1,
+        nowNanoseconds: 2_000_000_000)
+    }
+    XCTAssertEqual(fragments.count, 6)
+    XCTAssertTrue(fragments.allSatisfy { $0.encoded.count <= 4 * 1024 * 1024 - 1 })
+    XCTAssertTrue(fragments.dropLast().allSatisfy { !$0.isLast })
+    XCTAssertTrue(fragments.last?.isLast == true)
+    let key = Data(repeating: 9, count: 32)
+    let cipher = RecordCipher(sendKey: key, receiveKey: key)
+    for fragment in fragments {
+      let sealed = try cipher.seal(channel: .video, payload: fragment.encoded)
+      let (channel, payload) = try cipher.open(sealed)
+      XCTAssertEqual(channel, .video)
+      XCTAssertEqual(try VideoFragment.decode(payload), fragment)
+    }
+  }
+
+  func testVideoDecoderRejectsFragmentSequenceAndTileBounds() throws {
+    let decoder = try TileDecoder(width: 64, height: 64)
+    var buffer = [UInt8](repeating: 0, count: 64 * 64 * 4)
+    let skipped = VideoFragment(
+      frame: 1, index: 1, isLast: true, captureTimeNanoseconds: 0, tiles: [])
+    XCTAssertThrowsError(
+      try buffer.withUnsafeMutableBytes {
+        try decoder.apply(skipped, to: $0.baseAddress!, bytesPerRow: 256, bufferID: 0)
+      })
+    let outOfRange = VideoFragment(
+      frame: 1, index: 0, isLast: true, captureTimeNanoseconds: 0,
+      tiles: [
+        TileRecord(index: 1, compression: .none, bytes: Data(repeating: 0, count: 64 * 64 * 4))
+      ])
+    XCTAssertThrowsError(
+      try buffer.withUnsafeMutableBytes {
+        try decoder.apply(outOfRange, to: $0.baseAddress!, bytesPerRow: 256, bufferID: 0)
+      })
+    let wrongLength = VideoFragment(
+      frame: 1, index: 0, isLast: true, captureTimeNanoseconds: 0,
+      tiles: [TileRecord(index: 0, compression: .none, bytes: Data([0]))])
+    XCTAssertThrowsError(
+      try buffer.withUnsafeMutableBytes {
+        try decoder.apply(wrongLength, to: $0.baseAddress!, bytesPerRow: 256, bufferID: 0)
+      })
+  }
+
+  func testVideoDecoderRejectsDuplicateAndBackwardFrameNumbers() throws {
+    let decoder = try TileDecoder(width: 64, height: 64)
+    var buffer = [UInt8](repeating: 0, count: 64 * 64 * 4)
+    let frame = VideoFragment(
+      frame: 2, index: 0, isLast: true, captureTimeNanoseconds: 0,
+      tiles: [
+        TileRecord(index: 0, compression: .none, bytes: Data(repeating: 1, count: buffer.count))
+      ])
+    _ = try buffer.withUnsafeMutableBytes {
+      try decoder.apply(frame, to: $0.baseAddress!, bytesPerRow: 256, bufferID: 0)
+    }
+    for number in [UInt32(2), 1] {
+      let stale = VideoFragment(
+        frame: number, index: 0, isLast: true, captureTimeNanoseconds: 0, tiles: [])
+      XCTAssertThrowsError(
+        try buffer.withUnsafeMutableBytes {
+          try decoder.apply(stale, to: $0.baseAddress!, bytesPerRow: 256, bufferID: 0)
+        })
+    }
+  }
+
+  func testVideoDecoderRejectsDuplicateTilesAndCorruptLZ4() throws {
+    let decoder = try TileDecoder(width: 64, height: 64)
+    var buffer = [UInt8](repeating: 0, count: 64 * 64 * 4)
+    let duplicate = VideoFragment(
+      frame: 1, index: 0, isLast: true, captureTimeNanoseconds: 0,
+      tiles: [
+        TileRecord(index: 0, compression: .none, bytes: Data(repeating: 1, count: buffer.count)),
+        TileRecord(index: 0, compression: .none, bytes: Data(repeating: 2, count: buffer.count)),
+      ])
+    XCTAssertThrowsError(
+      try buffer.withUnsafeMutableBytes {
+        try decoder.apply(duplicate, to: $0.baseAddress!, bytesPerRow: 256, bufferID: 0)
+      })
+    let corrupt = VideoFragment(
+      frame: 1, index: 0, isLast: true, captureTimeNanoseconds: 0,
+      tiles: [TileRecord(index: 0, compression: .lz4, bytes: Data([0]))])
+    XCTAssertThrowsError(
+      try buffer.withUnsafeMutableBytes {
+        try decoder.apply(corrupt, to: $0.baseAddress!, bytesPerRow: 256, bufferID: 0)
+      })
+  }
+
+  func testVideoDecoderRejectsChangedFrameAndBufferDuringFragments() throws {
+    let first = VideoFragment(
+      frame: 1, index: 0, isLast: false, captureTimeNanoseconds: 0, tiles: [])
+    let changedFrame = VideoFragment(
+      frame: 2, index: 1, isLast: true, captureTimeNanoseconds: 0, tiles: [])
+    let changedBuffer = VideoFragment(
+      frame: 1, index: 1, isLast: true, captureTimeNanoseconds: 0, tiles: [])
+    let frameDecoder = try TileDecoder(width: 64, height: 64)
+    var firstBuffer = [UInt8](repeating: 0, count: 64 * 64 * 4)
+    _ = try firstBuffer.withUnsafeMutableBytes {
+      try frameDecoder.apply(first, to: $0.baseAddress!, bytesPerRow: 256, bufferID: 0)
+    }
+    XCTAssertThrowsError(
+      try firstBuffer.withUnsafeMutableBytes {
+        try frameDecoder.apply(changedFrame, to: $0.baseAddress!, bytesPerRow: 256, bufferID: 0)
+      })
+    let bufferDecoder = try TileDecoder(width: 64, height: 64)
+    var secondBuffer = firstBuffer
+    _ = try firstBuffer.withUnsafeMutableBytes {
+      try bufferDecoder.apply(first, to: $0.baseAddress!, bytesPerRow: 256, bufferID: 0)
+    }
+    XCTAssertThrowsError(
+      try secondBuffer.withUnsafeMutableBytes {
+        try bufferDecoder.apply(changedBuffer, to: $0.baseAddress!, bytesPerRow: 256, bufferID: 1)
+      })
+  }
+
+  func testTileGridMarksDirtyRectanglesAndFallsBackToFullImage() throws {
+    var grid = try TileGrid(width: 129, height: 65)
+    grid.mark([CGRect(x: 64, y: 0, width: 1, height: 1)])
+    XCTAssertEqual(grid.indices, [1])
+    grid.clear()
+    grid.mark([], invalid: true)
+    XCTAssertEqual(grid.markedCount, grid.count)
+    grid.clear()
+    grid.mark(nil)
+    XCTAssertEqual(grid.markedCount, grid.count)
+    XCTAssertThrowsError(try TileGrid(width: Int.max, height: 64))
+  }
+
+  func testEncoderUsesPeriodicFullScanAndSendsOnlyActuallyChangedTiles() throws {
+    let width = 128
+    let rowBytes = width * 4
+    var source = [UInt8](repeating: 0, count: rowBytes * 64)
+    let encoder = try TileEncoder(width: width, height: 64, bytesPerRow: rowBytes)
+    _ = try source.withUnsafeBytes {
+      try encoder.encode(
+        baseAddress: $0.baseAddress!, frame: 1, captureTimeNanoseconds: 1,
+        nowNanoseconds: 2_000_000_000)
+    }
+    source[65 * 4] = 81
+    let beforeScan = try source.withUnsafeBytes {
+      try encoder.encode(
+        baseAddress: $0.baseAddress!, frame: 2, captureTimeNanoseconds: 2,
+        nowNanoseconds: 2_500_000_000)
+    }
+    XCTAssertTrue(beforeScan.isEmpty)
+    let scanned = try source.withUnsafeBytes {
+      try encoder.encode(
+        baseAddress: $0.baseAddress!, frame: 3, captureTimeNanoseconds: 3,
+        nowNanoseconds: 3_000_000_000)
+    }
+    XCTAssertEqual(scanned.flatMap(\.tiles).map(\.index), [1])
+    source[0] = 99
+    encoder.accumulateDirtyRects([CGRect(x: 0, y: 0, width: 128, height: 64)])
+    let minimal = try source.withUnsafeBytes {
+      try encoder.encode(
+        baseAddress: $0.baseAddress!, frame: 4, captureTimeNanoseconds: 4,
+        nowNanoseconds: 3_000_000_001)
+    }
+    XCTAssertEqual(minimal.flatMap(\.tiles).map(\.index), [0])
+  }
+
+  func testDroppedCapturesAccumulateDirtyTileCandidates() throws {
+    let width = 128
+    let height = 64
+    let rowBytes = width * 4
+    var source = [UInt8](repeating: 0, count: rowBytes * height)
+    let encoder = try TileEncoder(width: width, height: height, bytesPerRow: rowBytes)
+    let decoder = try TileDecoder(width: width, height: height)
+    var output = [UInt8](repeating: 0, count: source.count)
+
+    let initial = try source.withUnsafeBytes {
+      try encoder.encode(
+        baseAddress: $0.baseAddress!, frame: 1, captureTimeNanoseconds: 1,
+        nowNanoseconds: 2_000_000_000)
+    }
+    for fragment in initial {
+      _ = try output.withUnsafeMutableBytes {
+        try decoder.apply(fragment, to: $0.baseAddress!, bytesPerRow: rowBytes, bufferID: 0)
+      }
+    }
+
+    source[0] = 41
+    encoder.dropFrame(dirtyRects: [CGRect(x: 0, y: 0, width: 1, height: 1)])
+    source[65 * 4] = 82
+    encoder.dropFrame(dirtyRects: [CGRect(x: 65, y: 0, width: 1, height: 1)])
+    let latest = try source.withUnsafeBytes {
+      try encoder.encode(
+        baseAddress: $0.baseAddress!, frame: 2, captureTimeNanoseconds: 2,
+        nowNanoseconds: 2_000_000_001)
+    }
+    XCTAssertEqual(latest.flatMap(\.tiles).map(\.index), [0, 1])
+    for fragment in latest {
+      _ = try output.withUnsafeMutableBytes {
+        try decoder.apply(fragment, to: $0.baseAddress!, bytesPerRow: rowBytes, bufferID: 0)
+      }
+    }
+    XCTAssertEqual(output, source)
+  }
+
+  func testTileEncoderDecoderHandlesPaddedStrideAndEdgeTiles() throws {
+    let width = 67
+    let height = 65
+    let stride = width * 4 + 20
+    var source = [UInt8](repeating: 0xee, count: stride * height)
+    for y in 0..<height {
+      for x in 0..<width {
+        let o = y * stride + x * 4
+        source[o] = UInt8(x)
+        source[o + 1] = UInt8(y)
+        source[o + 2] = UInt8(x ^ y)
+        source[o + 3] = 255
+      }
+    }
+    for compression in [TileCompression.none, .lz4] {
+      let encoder = try TileEncoder(width: width, height: height, bytesPerRow: stride)
+      let fragments = try source.withUnsafeBytes {
+        try encoder.encode(
+          baseAddress: $0.baseAddress!, frame: 1, captureTimeNanoseconds: 55,
+          compression: compression, nowNanoseconds: 2_000_000_000)
+      }
+      XCTAssertEqual(fragments.count, 1)
+      var output = [UInt8](repeating: 0, count: stride * height)
+      let decoder = try TileDecoder(width: width, height: height)
+      for fragment in fragments {
+        let done = try output.withUnsafeMutableBytes {
+          try decoder.apply(fragment, to: $0.baseAddress!, bytesPerRow: stride, bufferID: 0)
+        }
+        XCTAssertEqual(done, 1)
+      }
+      for y in 0..<height {
+        XCTAssertEqual(
+          Array(output[y * stride..<y * stride + width * 4]),
+          Array(source[y * stride..<y * stride + width * 4]))
+      }
+    }
+  }
+
+  func test3024ImagesRoundTripForAllPatternsAndCompressionModes() throws {
+    let width = 3024
+    let height = 1964
+    let rowBytes = width * 4
+    for pattern in 0..<5 {
+      var source = [UInt8](repeating: 0, count: rowBytes * height)
+      var random: UInt32 = 0x1234_5678
+      for y in 0..<height {
+        for x in 0..<width {
+          let offset = y * rowBytes + x * 4
+          switch pattern {
+          case 0:
+            source[offset] = UInt8(x & 255)
+            source[offset + 1] = UInt8(y & 255)
+            source[offset + 2] = UInt8((x + y) & 255)
+          case 1:
+            let value: UInt8 = ((x ^ y) & 1) == 0 ? 255 : 0
+            source[offset] = value
+            source[offset + 1] = value
+            source[offset + 2] = value
+          case 2:
+            source[offset] = 91
+            source[offset + 1] = 91
+            source[offset + 2] = 91
+          case 3:
+            let cellX = x % 24
+            let cellY = y % 40
+            let stroke =
+              (cellX == 3 || cellX == 4) && cellY > 4 && cellY < 34
+              || (cellY == 5 || cellY == 20 || cellY == 33) && cellX > 3 && cellX < 21
+              || (cellX == 20 || cellX == 19) && cellY > 5 && cellY < 33
+            let value: UInt8 = stroke ? 240 : 12
+            source[offset] = value
+            source[offset + 1] = value
+            source[offset + 2] = value
+          default:
+            random = random &* 1_664_525 &+ 1_013_904_223
+            source[offset] = UInt8(truncatingIfNeeded: random >> 24)
+            random = random &* 1_664_525 &+ 1_013_904_223
+            source[offset + 1] = UInt8(truncatingIfNeeded: random >> 24)
+            random = random &* 1_664_525 &+ 1_013_904_223
+            source[offset + 2] = UInt8(truncatingIfNeeded: random >> 24)
+          }
+          source[offset + 3] = 255
+        }
+      }
+      for compression in [TileCompression.none, .lz4] {
+        let encoder = try TileEncoder(width: width, height: height, bytesPerRow: rowBytes)
+        let decoder = try TileDecoder(width: width, height: height)
+        var output = [UInt8](repeating: 0, count: source.count)
+        let fragments = try source.withUnsafeBytes {
+          try encoder.encode(
+            baseAddress: $0.baseAddress!, frame: 1, captureTimeNanoseconds: 1,
+            compression: compression, nowNanoseconds: 2_000_000_000)
+        }
+        for fragment in fragments {
+          _ = try output.withUnsafeMutableBytes {
+            try decoder.apply(
+              fragment, to: $0.baseAddress!, bytesPerRow: rowBytes, bufferID: 0)
+          }
+        }
+        XCTAssertEqual(output, source, "pattern \(pattern), compression \(compression)")
+        if compression == .lz4 && [0, 3, 4].contains(pattern) {
+          let encodedBytes = fragments.flatMap(\.tiles).reduce(0) { $0 + $1.bytes.count }
+          let ratio = Double(encodedBytes) / Double(source.count)
+          print("VIDEO_RATIO pattern=\(pattern) lz4_ratio=\(ratio)")
+        }
+      }
+    }
+  }
+
+  func testThreeDisplayBuffersStaySynchronizedAcrossFrames() throws {
+    let width = 129
+    let height = 97
+    let rowBytes = width * 4
+    let encoder = try TileEncoder(width: width, height: height, bytesPerRow: rowBytes)
+    let decoder = try TileDecoder(width: width, height: height)
+    var source = [UInt8](repeating: 20, count: rowBytes * height)
+    var buffers = (0..<3).map { _ in [UInt8](repeating: 0, count: rowBytes * height) }
+
+    func sendFrame(_ frame: UInt32, bufferID: Int) throws {
+      let fragments = try source.withUnsafeBytes {
+        try encoder.encode(
+          baseAddress: $0.baseAddress!, frame: frame, captureTimeNanoseconds: UInt64(frame),
+          nowNanoseconds: 2_000_000_000 + UInt64(frame))
+      }
+      for fragment in fragments {
+        _ = try buffers[bufferID].withUnsafeMutableBytes {
+          try decoder.apply(
+            fragment, to: $0.baseAddress!, bytesPerRow: rowBytes, bufferID: bufferID)
+        }
+      }
+    }
+
+    func synchronizeBuffer(_ targetID: Int, from sourceID: Int) throws {
+      let sourcePixels = buffers[sourceID]
+      try sourcePixels.withUnsafeBytes { sourceBuffer in
+        try buffers[targetID].withUnsafeMutableBytes { target in
+          try decoder.synchronize(
+            bufferID: targetID, from: sourceBuffer.baseAddress!, sourceBytesPerRow: rowBytes,
+            to: target.baseAddress!, targetBytesPerRow: rowBytes)
+        }
+      }
+    }
+
+    try sendFrame(1, bufferID: 0)
+    source[0] = 33
+    encoder.accumulateDirtyRects([CGRect(x: 0, y: 0, width: 1, height: 1)])
+    try synchronizeBuffer(1, from: 0)
+    try sendFrame(2, bufferID: 1)
+    XCTAssertEqual(decoder.tilesToSynchronize(bufferID: 0), [0])
+    source[rowBytes * 66 + 66 * 4] = 44
+    encoder.accumulateDirtyRects([CGRect(x: 66, y: 66, width: 1, height: 1)])
+    try synchronizeBuffer(2, from: 1)
+    try sendFrame(3, bufferID: 2)
+
+    for bufferID in 0..<3 {
+      let sourceID = (bufferID + 2) % 3
+      try synchronizeBuffer(bufferID, from: sourceID)
+      XCTAssertEqual(buffers[bufferID], source)
+    }
+  }
+
+  func testLZ4EncoderFallsBackToRawTilesForRandomPixels() throws {
+    var source = [UInt8](repeating: 0, count: 64 * 64 * 4)
+    var state: UInt32 = 0x1234_5678
+    for index in source.indices {
+      state = state &* 1_664_525 &+ 1_013_904_223
+      source[index] = UInt8(truncatingIfNeeded: state >> 24)
+    }
+    let encoder = try TileEncoder(width: 64, height: 64, bytesPerRow: 256)
+    let fragments = try source.withUnsafeBytes {
+      try encoder.encode(
+        baseAddress: $0.baseAddress!, frame: 1, captureTimeNanoseconds: 0,
+        compression: .lz4, nowNanoseconds: 2_000_000_000)
+    }
+    XCTAssertEqual(fragments.flatMap(\.tiles).map(\.compression), [.none])
+  }
+
+  func testFlowControllerRetainsOnlyLatestPendingFrame() {
+    var flow = FrameFlowController<Int>(maximumInFlight: 2)
+    XCTAssertEqual(flow.offer(10, number: 1, now: 100), 10)
+    XCTAssertEqual(flow.offer(20, number: 2, now: 200), 20)
+    XCTAssertNil(
+      flow.offer(30, number: 3, now: 300, dirtyRects: [CGRect(x: 0, y: 0, width: 1, height: 1)]))
+    XCTAssertNil(
+      flow.offer(40, number: 4, now: 400, dirtyRects: [CGRect(x: 64, y: 0, width: 1, height: 1)]))
+    let acknowledgement = flow.acknowledge(1)
+    XCTAssertEqual(acknowledgement?.pendingFrame?.frame, 40)
+    XCTAssertEqual(flow.inFlight.count, 2)
+    XCTAssertEqual(flow.inFlight[4], 400)
+    XCTAssertEqual(acknowledgement?.pendingFrame?.dirtyRects?.count, 2)
+  }
+
+  func testLZ4TileRoundTripDirtyAccumulationAndStatistics() throws {
+    let width = 128
+    let height = 128
+    let stride = width * 4
+    var source = [UInt8](repeating: 0, count: stride * height)
+    for y in 0..<height {
+      for x in 0..<width {
+        let o = y * stride + x * 4
+        source[o] = UInt8((x + y) % 7)
+        source[o + 1] = UInt8((x + y) % 7)
+        source[o + 2] = UInt8((x + y) % 7)
+        source[o + 3] = 255
+      }
+    }
+    let encoder = try TileEncoder(width: width, height: height, bytesPerRow: stride)
+    encoder.accumulateDirtyRects(nil)
+    let start = DispatchTime.now().uptimeNanoseconds
+    let fragments = try source.withUnsafeBytes {
+      try encoder.encode(
+        baseAddress: $0.baseAddress!, frame: 1, captureTimeNanoseconds: 1, compression: .lz4,
+        nowNanoseconds: 2_000_000_000)
+    }
+    XCTAssertTrue(fragments.flatMap(\.tiles).contains { $0.compression == .lz4 })
+    var output = [UInt8](repeating: 0, count: stride * height)
+    let decoder = try TileDecoder(width: width, height: height)
+    for f in fragments {
+      _ = try output.withUnsafeMutableBytes {
+        try decoder.apply(f, to: $0.baseAddress!, bytesPerRow: stride, bufferID: 1)
+      }
+    }
+    XCTAssertEqual(output, source)
+    source[64 * 4] = 71
+    encoder.dropFrame(dirtyRects: [CGRect(x: 64, y: 0, width: 1, height: 1)])
+    XCTAssertEqual(
+      try source.withUnsafeBytes {
+        try encoder.encode(
+          baseAddress: $0.baseAddress!, frame: 2, captureTimeNanoseconds: 2,
+          nowNanoseconds: 2_000_000_001
+        ).flatMap(\.tiles).map(\.index)
+      }, [1])
+    var stats = VideoStatistics()
+    XCTAssertNil(
+      stats.add(
+        .init(tiles: 4, bytes: 100, encodeNanoseconds: 10, captureToAckNanoseconds: 30), now: start)
+    )
+    XCTAssertEqual(
+      stats.add(
+        .init(tiles: 2, bytes: 50, encodeNanoseconds: 20, captureToAckNanoseconds: 40),
+        now: start + 5_000_000_000)?.p95Latency, 40)
+    XCTAssertNil(
+      stats.add(
+        .init(tiles: 1, bytes: 25, encodeNanoseconds: 5, captureToAckNanoseconds: 10),
+        now: start))
+  }
+
+  func testVideoPerformanceMeasurementAt3024x1964() throws {
+    let width = 3024
+    let height = 1964
+    let rowBytes = width * 4
+    let initial = [UInt8](repeating: 0, count: rowBytes * height)
+    for mode in [TileCompression.none, .lz4] {
+      let encoder = try TileEncoder(width: width, height: height, bytesPerRow: rowBytes)
+      let decoder = try TileDecoder(width: width, height: height)
+      var full = initial
+      for i in stride(from: 0, to: full.count, by: 4) {
+        full[i] = 24
+        full[i + 1] = 80
+        full[i + 2] = 160
+        full[i + 3] = 255
+      }
+      encoder.accumulateDirtyRects(nil)
+      let e0 = DispatchTime.now().uptimeNanoseconds
+      let fullFragments = try full.withUnsafeBytes {
+        try encoder.encode(
+          baseAddress: $0.baseAddress!, frame: 1, captureTimeNanoseconds: 1, compression: mode,
+          nowNanoseconds: 2_000_000_000)
+      }
+      let fullEncode = DispatchTime.now().uptimeNanoseconds - e0
+      var display = [UInt8](repeating: 0, count: rowBytes * height)
+      let d0 = DispatchTime.now().uptimeNanoseconds
+      for f in fullFragments {
+        _ = try display.withUnsafeMutableBytes {
+          try decoder.apply(f, to: $0.baseAddress!, bytesPerRow: rowBytes, bufferID: 0)
+        }
+      }
+      let fullDecode = DispatchTime.now().uptimeNanoseconds - d0
+      XCTAssertEqual(display, full)
+      full[0] = 25
+      encoder.accumulateDirtyRects([CGRect(x: 0, y: 0, width: 1, height: 1)])
+      let e1 = DispatchTime.now().uptimeNanoseconds
+      let oneFragments = try full.withUnsafeBytes {
+        try encoder.encode(
+          baseAddress: $0.baseAddress!, frame: 2, captureTimeNanoseconds: 2, compression: mode,
+          nowNanoseconds: 2_000_000_001)
+      }
+      let oneEncode = DispatchTime.now().uptimeNanoseconds - e1
+      let d1 = DispatchTime.now().uptimeNanoseconds
+      for f in oneFragments {
+        _ = try display.withUnsafeMutableBytes {
+          try decoder.apply(f, to: $0.baseAddress!, bytesPerRow: rowBytes, bufferID: 0)
+        }
+      }
+      let oneDecode = DispatchTime.now().uptimeNanoseconds - d1
+      let rawBytes = fullFragments.flatMap(\.tiles).reduce(0) { $0 + $1.bytes.count }
+      print(
+        "VIDEO_PERF mode=\(mode) full_encode_ns=\(fullEncode) full_decode_ns=\(fullDecode) one_tile_encode_ns=\(oneEncode) one_tile_decode_ns=\(oneDecode) full_wire_bytes=\(rawBytes) compression_ratio=\(Double(rawBytes)/Double(width*height*4))"
+      )
+    }
+  }
+
+  func testRecordConnectionLoopbackFullFramePerformanceAt3024x1964() throws {
+    let width = 3024
+    let height = 1964
+    let rowBytes = width * 4
+    var pixels = [UInt8](repeating: 0, count: rowBytes * height)
+    for offset in stride(from: 0, to: pixels.count, by: 4) {
+      pixels[offset] = 24
+      pixels[offset + 1] = 80
+      pixels[offset + 2] = 160
+      pixels[offset + 3] = 255
+    }
+    let encoder = try TileEncoder(width: width, height: height, bytesPerRow: rowBytes)
+    encoder.accumulateDirtyRects(nil)
+    let fragments = try pixels.withUnsafeBytes {
+      try encoder.encode(
+        baseAddress: $0.baseAddress!, frame: 1, captureTimeNanoseconds: 1,
+        compression: .none)
+    }
+    let interface = LinkInterface(name: "lo0")
+    try interface.validate()
+    let port = try unusedTCPPort()
+    let listener = try TCPListener(interface: interface, port: port)
+    defer { listener.close() }
+    let key = Data(repeating: 0x61, count: 32)
+    let senderSocket = try SocketTransport.connect(
+      host: "127.0.0.1", port: port, interface: interface)
+    let sender = RecordConnection(
+      socket: senderSocket, cipher: RecordCipher(sendKey: key, receiveKey: key))
+    let decoder = try TileDecoder(width: width, height: height)
+    var display = [UInt8](repeating: 0, count: pixels.count)
+    let finished = expectation(description: "loopback frame decoded")
+    let start = DispatchTime.now().uptimeNanoseconds
+    DispatchQueue.global().async {
+      do {
+        let receiverSocket = try listener.accept()
+        defer { receiverSocket.close() }
+        let receiver = RecordConnection(
+          socket: receiverSocket, cipher: RecordCipher(sendKey: key, receiveKey: key))
+        for _ in fragments {
+          let (channel, payload) = try receiver.receive()
+          XCTAssertEqual(channel, .video)
+          let fragment = try VideoFragment.decode(payload)
+          _ = try display.withUnsafeMutableBytes {
+            try decoder.apply(fragment, to: $0.baseAddress!, bytesPerRow: rowBytes, bufferID: 0)
+          }
+        }
+        finished.fulfill()
+      } catch {
+        XCTFail("\(error)")
+        finished.fulfill()
+      }
+    }
+    for fragment in fragments {
+      try sender.send(.video, fragment.encoded)
+    }
+    wait(for: [finished], timeout: 30)
+    let elapsed = DispatchTime.now().uptimeNanoseconds - start
+    XCTAssertEqual(display, pixels)
+    print(
+      "RECORD_LOOPBACK interface=lo0 width=\(width) height=\(height) fragments=\(fragments.count) elapsed_ns=\(elapsed)"
+    )
+    senderSocket.close()
+  }
 
   func testProbeArgumentsAcceptsInterfaceInDifferentPositions() throws {
     let before = try ProbeArguments.parse(["--interface", "en5", "main", "--throughput", "1024"])
@@ -161,7 +880,8 @@ final class CoreTests: XCTestCase {
     XCTAssertFalse(interface.accepts(sourceInterfaceIndex: 0, sourceAddress: loopback))
     XCTAssertFalse(
       interface.accepts(sourceInterfaceIndex: interface.index &+ 1, sourceAddress: loopback))
-    XCTAssertFalse(interface.accepts(sourceInterfaceIndex: interface.index, sourceAddress: external))
+    XCTAssertFalse(
+      interface.accepts(sourceInterfaceIndex: interface.index, sourceAddress: external))
   }
 
   func testLinkInterfaceParsesTruncatedIPv4NetmasksAndSubnets() throws {
@@ -218,7 +938,8 @@ final class CoreTests: XCTestCase {
     storeNativeBytes(UInt32(second.count + 16), into: &outOfRangeLength, at: lengthOffset)
     XCTAssertNil(parsedReceiveInterfaceIndex(outOfRangeLength))
 
-    let shortPayloadLength = (MemoryLayout<sockaddr_dl>.offset(of: \.sdl_index) ?? 2)
+    let shortPayloadLength =
+      (MemoryLayout<sockaddr_dl>.offset(of: \.sdl_index) ?? 2)
       + MemoryLayout<UInt16>.size - 1
     let short = controlMessage(
       level: IPPROTO_IP, type: IP_RECVIF,
@@ -253,7 +974,9 @@ final class CoreTests: XCTestCase {
     let sent = data.withUnsafeBytes { bytes in
       withUnsafePointer(to: &destination) { pointer in
         pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-          sendto(sender, bytes.baseAddress, bytes.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+          sendto(
+            sender, bytes.baseAddress, bytes.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size)
+          )
         }
       }
     }
@@ -879,6 +1602,7 @@ final class CoreTests: XCTestCase {
     for m: ControlMessage in [
       .confirm, .approve, .reject, .peerState(true), .peerState(false), .ping(42), .pong(42),
       .bye("done"), .throughputEnd, .throughputBytes(1024),
+      .videoStatistics(fpsMilli: 40_000, medianNanoseconds: 15_000_000, p95Nanoseconds: 27_000_000),
     ] {
       XCTAssertEqual(try ControlMessage.decode(m.encoded), m)
     }

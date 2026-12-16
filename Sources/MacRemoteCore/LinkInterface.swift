@@ -120,7 +120,9 @@ public struct LinkInterface {
       guard let mask = Self.parseIPv4Netmask(rawMask) else { continue }
       if Self.addressesMatchSubnet(
         localAddress: localAddress, remoteAddress: sourceAddress.s_addr, netmask: mask)
-      { return true }
+      {
+        return true
+      }
     }
     return false
   }

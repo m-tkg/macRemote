@@ -53,12 +53,24 @@ public final class TCPListener {
 
   deinit {
     close()
+    Darwin.close(descriptor)
   }
 
   /// Accepts one peer and returns a configured transport that owns the accepted socket.
   public func accept() throws -> SocketTransport {
     var fd: Int32
     while true {
+      closeLock.lock()
+      let closed = isClosed
+      closeLock.unlock()
+      guard !closed else { throw listenerError(ECANCELED) }
+      var pollDescriptor = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
+      let pollResult = Darwin.poll(&pollDescriptor, 1, 250)
+      if pollResult == 0 { continue }
+      if pollResult < 0 {
+        if errno == EINTR { continue }
+        throw listenerError(errno)
+      }
       var address = sockaddr()
       var length = socklen_t(MemoryLayout<sockaddr>.size)
       fd = Darwin.accept(descriptor, &address, &length)
@@ -68,6 +80,10 @@ public final class TCPListener {
       if errno == EINTR {
         continue
       }
+      closeLock.lock()
+      let wasClosed = isClosed
+      closeLock.unlock()
+      if wasClosed { throw listenerError(ECANCELED) }
       if errno == ECONNABORTED || errno == EAGAIN || errno == EWOULDBLOCK {
         continue
       }
@@ -91,7 +107,7 @@ public final class TCPListener {
       return
     }
     isClosed = true
-    Darwin.close(descriptor)
+    _ = shutdown(descriptor, SHUT_RDWR)
   }
 }
 
