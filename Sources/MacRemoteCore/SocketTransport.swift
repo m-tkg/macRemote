@@ -15,6 +15,33 @@ public final class SocketTransport {
     interfaceIndex = if_nametoindex(interface.name)
   }
 
+  /// Returns the connected peer's IPv4 address when available.
+  public var remoteAddress: String? {
+    closeLock.lock()
+    defer { closeLock.unlock() }
+    guard !isClosed else { return nil }
+    var address = sockaddr_in()
+    var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+    let result = withUnsafeMutablePointer(to: &address) { pointer in
+      pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+        getpeername(descriptor, $0, &length)
+      }
+    }
+    guard result == 0,
+      length >= socklen_t(MemoryLayout<sockaddr_in>.size),
+      address.sin_family == sa_family_t(AF_INET)
+    else { return nil }
+    var ipv4 = address.sin_addr
+    var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+    return buffer.withUnsafeMutableBufferPointer { output in
+      guard let destination = output.baseAddress else { return nil }
+      return withUnsafePointer(to: &ipv4) { source in
+        inet_ntop(AF_INET, source, destination, socklen_t(INET_ADDRSTRLEN))
+          .map { String(cString: $0) }
+      }
+    }
+  }
+
   deinit {
     close()
   }

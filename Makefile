@@ -5,10 +5,13 @@ LOCAL_CONFIG := Config/Local.xcconfig
 LOCAL_TEAM := $(shell if [ -f $(LOCAL_CONFIG) ]; then awk -F= '/^[[:space:]]*DEVELOPMENT_TEAM[[:space:]]*=/ {value=$$2; sub(/;.*/, "", value); sub(/[[:space:]]*\/\/.*/, "", value); gsub(/[[:space:]]/, "", value); print value; exit}' $(LOCAL_CONFIG); fi)
 XCODEGEN ?= $(shell command -v xcodegen || echo /opt/homebrew/bin/xcodegen)
 
+# With Config/Local.xcconfig (DEVELOPMENT_TEAM, CODE_SIGN_STYLE and
+# CODE_SIGN_IDENTITY), Base.xcconfig includes it and signing comes from there.
+# Without it, build with an ad hoc signature.
 ifeq ($(strip $(LOCAL_TEAM)),)
 SIGNING_SETTINGS := CODE_SIGN_IDENTITY=-
 else
-SIGNING_SETTINGS := DEVELOPMENT_TEAM=$(LOCAL_TEAM) 'CODE_SIGN_IDENTITY=Apple Development'
+SIGNING_SETTINGS :=
 endif
 
 gen:

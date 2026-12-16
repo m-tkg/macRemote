@@ -42,6 +42,7 @@ Tests/MacRemoteCoreTests/
 - ポートは UDP 50510。
 - 1秒ごとに、インターフェースのブロードキャストアドレスへ JSON のビーコンを送る：
   `{"svc":"macRemote","proto":1,"role":"main|secondary","name":"…","key":"<base64 32B 静的公開鍵>","ready":true}`
+- 受信したインターフェースを `IP_RECVIF` で確認し、指定したインターフェース以外から届いたパケットと、そのサブネット外からのパケットは捨てる。
 - 受信側の検証：`svc` が一致すること、`key` が32バイトであること、`name` が1〜64文字で制御文字を含まないこと、自分の鍵ではないこと、送信元アドレスが自分ではないこと。1KB を超えるパケットは捨てる。
 - 4秒間ビーコンが届かなければ、相手は消えたとみなす。
 - `proto` が自分と違う相手も一覧には出すが、「バージョン不一致」として扱い、接続はしない。
@@ -81,7 +82,7 @@ Tests/MacRemoteCoreTests/
 
 ### mrprobe（手動検証用 CLI）
 
-- `mrprobe secondary` / `mrprobe main [--peer NAME]`
+- `mrprobe [--interface NAME] secondary` / `mrprobe [--interface NAME] main [--peer NAME]`（`--interface` を省略すると `bridge0`。同じケーブルでも USB 接続（`en5` など）になることがあるため、使うインターフェースを指定できるようにしている）
 - 発見 → 接続 → （未ペアなら SAS を表示し、y/n で承認）→ Ping を100回送って RTT の中央値と p95 を表示 → `--throughput 1024` で 1 GiB を video チャネルで送り、Gbps を表示。
 - `mrprobe forget`：ペアリングを削除する。
 

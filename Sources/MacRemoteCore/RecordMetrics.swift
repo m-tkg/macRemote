@@ -20,7 +20,8 @@ extension RecordConnection {
   }
 
   /// Handles Ping requests and reports video bytes after a throughput end marker.
-  public func serveRequests() throws {
+  @discardableResult
+  public func serveRequests() throws -> String {
     var receivedVideoBytes: UInt64 = 0
     while true {
       let (channel, payload) = try receive()
@@ -37,8 +38,8 @@ extension RecordConnection {
       case .throughputEnd:
         try send(.control, ControlMessage.throughputBytes(receivedVideoBytes).encoded)
         receivedVideoBytes = 0
-      case .bye:
-        return
+      case .bye(let reason):
+        return reason
       default:
         throw RemoteError.invalidRecord
       }
@@ -47,7 +48,7 @@ extension RecordConnection {
 
   /// Serves the control protocol through the shared request loop.
   public func servePings() throws {
-    try serveRequests()
+    _ = try serveRequests()
   }
 }
 

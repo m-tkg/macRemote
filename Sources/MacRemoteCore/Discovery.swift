@@ -23,11 +23,15 @@ public struct Discovery {
     }
     var broadcast: Int32 = 1
     var reuse: Int32 = 1
+    var receiveInterface: Int32 = 1
     let optionsOK =
       setsockopt(
         descriptor, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size)) == 0
       && setsockopt(
         descriptor, IPPROTO_IP, IP_BOUND_IF, &index, socklen_t(MemoryLayout<UInt32>.size)) == 0
+      && setsockopt(
+        descriptor, IPPROTO_IP, IP_RECVIF, &receiveInterface,
+        socklen_t(MemoryLayout<Int32>.size)) == 0
       && setsockopt(
         descriptor, SOL_SOCKET, SO_BROADCAST, &broadcast, socklen_t(MemoryLayout<Int32>.size)) == 0
     guard optionsOK else {
@@ -86,9 +90,10 @@ public struct Discovery {
 
   /// Collects validated beacons until an absolute timeout expires.
   public static func receive(
-    interface: LinkInterface, timeout: TimeInterval = 4, ownKey: Data? = nil
+    interface: LinkInterface, timeout: TimeInterval = 4, ownKey: Data? = nil,
+    port: UInt16 = Discovery.port
   ) throws -> [(Beacon, String)] {
-    let listener = try BeaconListener(interface: interface, ownKey: ownKey)
+    let listener = try BeaconListener(interface: interface, ownKey: ownKey, port: port)
     let deadline = ProcessInfo.processInfo.systemUptime + max(0, timeout)
     var beacons: [(Beacon, String)] = []
 

@@ -6,11 +6,260 @@ import XCTest
 
 final class CoreTests: XCTestCase {
 
+  func testProbeArgumentsAcceptsInterfaceInDifferentPositions() throws {
+    let before = try ProbeArguments.parse(["--interface", "en5", "main", "--throughput", "1024"])
+    XCTAssertEqual(before.command, "main")
+    XCTAssertEqual(before.interfaceName, "en5")
+    XCTAssertEqual(before.options, ["--throughput", "1024"])
+
+    let after = try ProbeArguments.parse(["main", "--throughput", "1024", "--interface", "en5"])
+    XCTAssertEqual(after.command, "main")
+    XCTAssertEqual(after.interfaceName, "en5")
+    XCTAssertEqual(after.options, ["--throughput", "1024"])
+  }
+
+  func testProbeArgumentsRejectsMissingInterfaceValue() {
+    XCTAssertThrowsError(try ProbeArguments.parse(["main", "--interface"])) { error in
+      XCTAssertTrue(error.localizedDescription.contains("--interface"))
+    }
+  }
+
+  func testProbeArgumentsValidatesInterfaceValuesAndEqualsForm() throws {
+    XCTAssertEqual(try ProbeArguments.parse(["main"]).interfaceName, "bridge0")
+    XCTAssertThrowsError(try ProbeArguments.parse(["main", "--interface", "--throughput"]))
+    XCTAssertThrowsError(try ProbeArguments.parse(["main", "--interface", ""]))
+    XCTAssertThrowsError(try ProbeArguments.parse(["main", "--interface", "  \t"]))
+    XCTAssertThrowsError(try ProbeArguments.parse(["main", "--interface", "-en5"]))
+    XCTAssertEqual(try ProbeArguments.parse(["main", "--interface=en5"]).interfaceName, "en5")
+    XCTAssertThrowsError(try ProbeArguments.parse(["main", "--interface="]))
+  }
+
+  func testLinkInterfaceReportsMissingInterfaceName() {
+    XCTAssertThrowsError(try LinkInterface(name: "mrprobe-nosuch0-test").validate()) { error in
+      XCTAssertTrue(error.localizedDescription.contains("mrprobe-nosuch0-test"))
+      XCTAssertTrue(error.localizedDescription.contains("見つかりません"))
+    }
+  }
+
   private func hello(_ value: UInt8 = 1, proto: UInt16 = 1) throws -> Hello {
     try Hello(
       proto: proto, staticKey: Data(repeating: value, count: 32),
       ephemeralKey: Data(repeating: value + 1, count: 32),
       nonce: Data(repeating: value + 2, count: 32))
+  }
+
+  private func unusedUDPPort() throws -> UInt16 {
+    let descriptor = socket(AF_INET, SOCK_DGRAM, 0)
+    XCTAssertGreaterThanOrEqual(descriptor, 0)
+    defer { Darwin.close(descriptor) }
+    var address = sockaddr_in()
+    address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    address.sin_family = sa_family_t(AF_INET)
+    address.sin_addr = in_addr(s_addr: in_addr_t(0))
+    address.sin_port = 0
+    let result = withUnsafePointer(to: &address) { pointer in
+      pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+        Darwin.bind(descriptor, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+      }
+    }
+    XCTAssertEqual(result, 0)
+    var boundAddress = sockaddr_in()
+    var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+    let nameResult = withUnsafeMutablePointer(to: &boundAddress) { pointer in
+      pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+        getsockname(descriptor, $0, &length)
+      }
+    }
+    XCTAssertEqual(nameResult, 0)
+    return UInt16(bigEndian: boundAddress.sin_port)
+  }
+
+  private func unusedTCPPort() throws -> UInt16 {
+    let descriptor = socket(AF_INET, SOCK_STREAM, 0)
+    XCTAssertGreaterThanOrEqual(descriptor, 0)
+    defer { Darwin.close(descriptor) }
+    var address = sockaddr_in()
+    address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    address.sin_family = sa_family_t(AF_INET)
+    address.sin_addr = in_addr(s_addr: in_addr_t(0))
+    address.sin_port = 0
+    let result = withUnsafePointer(to: &address) { pointer in
+      pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+        Darwin.bind(descriptor, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+      }
+    }
+    XCTAssertEqual(result, 0)
+    var boundAddress = sockaddr_in()
+    var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+    let nameResult = withUnsafeMutablePointer(to: &boundAddress) { pointer in
+      pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+        getsockname(descriptor, $0, &length)
+      }
+    }
+    XCTAssertEqual(nameResult, 0)
+    return UInt16(bigEndian: boundAddress.sin_port)
+  }
+
+  private func storeNativeBytes<T>(_ value: T, into bytes: inout [UInt8], at offset: Int) {
+    var value = value
+    withUnsafeBytes(of: &value) { rawBytes in
+      for index in 0..<rawBytes.count {
+        bytes[offset + index] = rawBytes[index]
+      }
+    }
+  }
+
+  private func controlMessage(level: Int32, type: Int32, payload: [UInt8]) -> [UInt8] {
+    let dataOffset = (MemoryLayout<cmsghdr>.size + 3) & ~3
+    let messageLength = dataOffset + payload.count
+    let alignedLength = (messageLength + 3) & ~3
+    var bytes = [UInt8](repeating: 0, count: alignedLength)
+    var header = cmsghdr()
+    header.cmsg_len = UInt32(messageLength)
+    header.cmsg_level = level
+    header.cmsg_type = type
+    withUnsafeBytes(of: &header) { rawHeader in
+      for index in 0..<rawHeader.count {
+        bytes[index] = rawHeader[index]
+      }
+    }
+    for index in 0..<payload.count {
+      bytes[dataOffset + index] = payload[index]
+    }
+    return bytes
+  }
+
+  private func linkAddressPayload(
+    index: UInt16, family: UInt8 = UInt8(AF_LINK), length: Int? = nil
+  ) -> [UInt8] {
+    let familyOffset = MemoryLayout<sockaddr_dl>.offset(of: \.sdl_family) ?? 1
+    let indexOffset = MemoryLayout<sockaddr_dl>.offset(of: \.sdl_index) ?? 2
+    let payloadLength = length ?? max(familyOffset + 1, indexOffset + MemoryLayout<UInt16>.size)
+    var payload = [UInt8](repeating: 0, count: payloadLength)
+    storeNativeBytes(family, into: &payload, at: familyOffset)
+    if payloadLength >= indexOffset + MemoryLayout<UInt16>.size {
+      storeNativeBytes(index, into: &payload, at: indexOffset)
+    }
+    return payload
+  }
+
+  private func parsedReceiveInterfaceIndex(
+    _ bytes: [UInt8], controlLength: Int? = nil, flags: Int32 = 0
+  ) -> UInt32? {
+    bytes.withUnsafeBytes {
+      BeaconListener.parseReceiveInterfaceIndex(
+        $0, controlLength: controlLength ?? bytes.count, messageFlags: flags)
+    }
+  }
+
+  func testLinkInterfaceRejectsPacketsFromOtherInterfaceOrSubnet() throws {
+    let interface = LinkInterface(name: "lo0")
+    guard interface.index != 0 else { throw XCTSkip("loopback interface is unavailable") }
+    let loopback = in_addr(s_addr: inet_addr("127.0.0.1"))
+    let external = in_addr(s_addr: inet_addr("192.0.2.1"))
+    XCTAssertTrue(interface.accepts(sourceInterfaceIndex: interface.index, sourceAddress: loopback))
+    XCTAssertFalse(interface.accepts(sourceInterfaceIndex: 0, sourceAddress: loopback))
+    XCTAssertFalse(
+      interface.accepts(sourceInterfaceIndex: interface.index &+ 1, sourceAddress: loopback))
+    XCTAssertFalse(interface.accepts(sourceInterfaceIndex: interface.index, sourceAddress: external))
+  }
+
+  func testLinkInterfaceParsesTruncatedIPv4NetmasksAndSubnets() throws {
+    func parseMask(_ bytes: [UInt8]) -> in_addr_t? {
+      bytes.withUnsafeBytes { LinkInterface.parseIPv4Netmask($0) }
+    }
+    func address(_ text: String) -> in_addr_t {
+      inet_addr(text)
+    }
+    let afInet = UInt8(AF_INET)
+    let afUnspec = UInt8(AF_UNSPEC)
+    let mask16 = try XCTUnwrap(parseMask([6, afInet, 0, 0, 255, 255]))
+    let mask8 = try XCTUnwrap(parseMask([5, afInet, 0, 0, 255]))
+    XCTAssertTrue(
+      LinkInterface.addressesMatchSubnet(
+        localAddress: address("169.254.1.10"), remoteAddress: address("169.254.200.20"),
+        netmask: mask16))
+    XCTAssertFalse(
+      LinkInterface.addressesMatchSubnet(
+        localAddress: address("169.254.1.10"), remoteAddress: address("169.253.1.10"),
+        netmask: mask16))
+    XCTAssertFalse(
+      LinkInterface.addressesMatchSubnet(
+        localAddress: address("169.254.1.10"), remoteAddress: address("169.255.1.10"),
+        netmask: mask16))
+    XCTAssertEqual(mask8, address("255.0.0.0"))
+    XCTAssertEqual(mask16, address("255.255.0.0"))
+    XCTAssertEqual(parseMask([6, afUnspec, 0, 0, 255, 255]), mask16)
+    XCTAssertNil(parseMask([0, afInet, 0, 0, 255, 255]))
+    XCTAssertNil(parseMask([6, afInet, 0, 0, 0, 0]))
+    XCTAssertFalse(
+      LinkInterface.addressesMatchSubnet(
+        localAddress: address("169.254.1.10"), remoteAddress: address("169.254.200.20"),
+        netmask: 0))
+    XCTAssertFalse(
+      LinkInterface(name: "mrprobe-no-interface").accepts(
+        sourceInterfaceIndex: 0, sourceAddress: in_addr(s_addr: address("169.254.1.10"))))
+  }
+
+  func testBeaconListenerParsesIPReceiveInterfaceControlMessages() throws {
+    let payload = linkAddressPayload(index: 7)
+    let first = controlMessage(level: SOL_SOCKET, type: 0, payload: [1])
+    let second = controlMessage(level: IPPROTO_IP, type: IP_RECVIF, payload: payload)
+    XCTAssertEqual(parsedReceiveInterfaceIndex(first + second), 7)
+    XCTAssertNil(parsedReceiveInterfaceIndex(second, flags: Int32(MSG_CTRUNC)))
+    XCTAssertNil(parsedReceiveInterfaceIndex(second, controlLength: 0))
+
+    var zeroLength = second
+    let lengthOffset = MemoryLayout<cmsghdr>.offset(of: \.cmsg_len) ?? 0
+    storeNativeBytes(UInt32(0), into: &zeroLength, at: lengthOffset)
+    XCTAssertNil(parsedReceiveInterfaceIndex(zeroLength))
+
+    var outOfRangeLength = second
+    storeNativeBytes(UInt32(second.count + 16), into: &outOfRangeLength, at: lengthOffset)
+    XCTAssertNil(parsedReceiveInterfaceIndex(outOfRangeLength))
+
+    let shortPayloadLength = (MemoryLayout<sockaddr_dl>.offset(of: \.sdl_index) ?? 2)
+      + MemoryLayout<UInt16>.size - 1
+    let short = controlMessage(
+      level: IPPROTO_IP, type: IP_RECVIF,
+      payload: linkAddressPayload(index: 7, length: shortPayloadLength))
+    XCTAssertNil(parsedReceiveInterfaceIndex(short))
+
+    let zeroIndex = controlMessage(
+      level: IPPROTO_IP, type: IP_RECVIF, payload: linkAddressPayload(index: 0))
+    XCTAssertNil(parsedReceiveInterfaceIndex(zeroIndex))
+
+    let wrongFamily = controlMessage(
+      level: IPPROTO_IP, type: IP_RECVIF,
+      payload: linkAddressPayload(index: 7, family: UInt8(AF_INET)))
+    XCTAssertNil(parsedReceiveInterfaceIndex(wrongFamily))
+  }
+
+  func testBeaconListenerReceivesKernelReportedLoopbackInterface() throws {
+    let interface = LinkInterface(name: "lo0")
+    guard interface.index != 0 else { throw XCTSkip("loopback interface is unavailable") }
+    let port = try unusedUDPPort()
+    let listener = try BeaconListener(interface: interface, port: port)
+    defer { listener.close() }
+    let sender = socket(AF_INET, SOCK_DGRAM, 0)
+    XCTAssertGreaterThanOrEqual(sender, 0)
+    defer { Darwin.close(sender) }
+    var destination = sockaddr_in()
+    destination.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    destination.sin_family = sa_family_t(AF_INET)
+    destination.sin_port = port.bigEndian
+    destination.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+    let data = Data("interface-index".utf8)
+    let sent = data.withUnsafeBytes { bytes in
+      withUnsafePointer(to: &destination) { pointer in
+        pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+          sendto(sender, bytes.baseAddress, bytes.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+        }
+      }
+    }
+    XCTAssertEqual(sent, data.count)
+    let datagram = try XCTUnwrap(listener.receiveDatagram(timeout: 1))
+    XCTAssertEqual(datagram.interfaceIndex, interface.index)
   }
 
   func testHKDFKnownInputMatchesManualExpansion() throws {
@@ -58,6 +307,54 @@ final class CoreTests: XCTestCase {
     wait(for: [exp], timeout: 2)
     a.close()
     b.close()
+  }
+
+  func testSocketTransportRemoteAddressAndClosedSockets() throws {
+    var unixDescriptors = [Int32](repeating: -1, count: 2)
+    XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &unixDescriptors), 0)
+    let unixSocket = SocketTransport(fd: unixDescriptors[0], interface: LinkInterface())
+    let unixPeer = SocketTransport(fd: unixDescriptors[1], interface: LinkInterface())
+    XCTAssertNil(unixSocket.remoteAddress)
+    unixSocket.close()
+    XCTAssertNil(unixSocket.remoteAddress)
+    unixPeer.close()
+
+    let interface = LinkInterface(name: "lo0")
+    guard interface.index != 0 else { throw XCTSkip("loopback interface is unavailable") }
+    let port = try unusedTCPPort()
+    let listener = try TCPListener(interface: interface, port: port)
+    defer { listener.close() }
+    let accepted = expectation(description: "accepted loopback peer")
+    var acceptedAddress: String?
+    DispatchQueue.global().async {
+      do {
+        let socket = try listener.accept()
+        acceptedAddress = socket.remoteAddress
+        socket.close()
+        accepted.fulfill()
+      } catch {
+        XCTFail("\(error)")
+      }
+    }
+    let client = try SocketTransport.connect(host: "127.0.0.1", port: port, interface: interface)
+    XCTAssertEqual(client.remoteAddress, "127.0.0.1")
+    wait(for: [accepted], timeout: 2)
+    XCTAssertEqual(acceptedAddress, "127.0.0.1")
+    client.close()
+    XCTAssertNil(client.remoteAddress)
+  }
+
+  func testServeRequestsFailsWhenPeerDisconnectsWithoutBye() throws {
+    var descriptors = [Int32](repeating: -1, count: 2)
+    XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &descriptors), 0)
+    let local = SocketTransport(fd: descriptors[0], interface: LinkInterface())
+    let peer = SocketTransport(fd: descriptors[1], interface: LinkInterface())
+    let key = Data(repeating: 0x73, count: 32)
+    let connection = RecordConnection(
+      socket: local, cipher: RecordCipher(sendKey: key, receiveKey: key))
+    peer.close()
+    XCTAssertThrowsError(try connection.serveRequests())
+    local.close()
   }
 
   func testHandshakeKeyAgreementSASAndStaticSubstitutionFailsConfirm() throws {
@@ -134,9 +431,10 @@ final class CoreTests: XCTestCase {
     let server = RecordConnection(
       socket: serverSocket, cipher: RecordCipher(sendKey: key, receiveKey: key))
     let finished = expectation(description: "server handles measurement")
+    var serverByeReason: String?
     DispatchQueue.global().async {
       do {
-        try server.serveRequests()
+        serverByeReason = try server.serveRequests()
         finished.fulfill()
       } catch {
         XCTFail("\(error)")
@@ -149,6 +447,7 @@ final class CoreTests: XCTestCase {
     XCTAssertEqual(try ControlMessage.decode(payload), .throughputBytes(8192))
     try client.send(.control, ControlMessage.bye("done").encoded)
     wait(for: [finished], timeout: 2)
+    XCTAssertEqual(serverByeReason, "done")
     clientSocket.close()
     serverSocket.close()
   }
@@ -465,10 +764,11 @@ final class CoreTests: XCTestCase {
     }
     let sender = socket(AF_INET, SOCK_DGRAM, 0)
     XCTAssertGreaterThanOrEqual(sender, 0)
+    let port = try unusedUDPPort()
     var destination = sockaddr_in()
     destination.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
     destination.sin_family = sa_family_t(AF_INET)
-    destination.sin_port = Discovery.port.bigEndian
+    destination.sin_port = port.bigEndian
     destination.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
     let beacon = try Discovery.beaconData(
       role: "main", name: "Loopback", key: Data(repeating: 0x52, count: 32))
@@ -493,7 +793,7 @@ final class CoreTests: XCTestCase {
       timerQueue.sync {}
     }
     let start = ProcessInfo.processInfo.systemUptime
-    let results = try Discovery.receive(interface: interface, timeout: 1.0)
+    let results = try Discovery.receive(interface: interface, timeout: 1.0, port: port)
     let elapsed = ProcessInfo.processInfo.systemUptime - start
     timer.cancel()
     timerQueue.sync {}

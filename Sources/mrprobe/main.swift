@@ -1,8 +1,8 @@
 import CryptoKit
+import Darwin
 import Foundation
 import MacRemoteCore
 
-private let interface = LinkInterface()
 private let identityService = "com.mtkg.macRemote.identity"
 
 private final class PeerNameCache {
@@ -37,22 +37,75 @@ private func approveSAS(_ sas: String) -> Bool {
   return readLine()?.lowercased() == "y"
 }
 
+private func connectionErrorMessage(_ error: Error) -> String {
+  if let cryptoError = error as? CryptoKitError {
+    switch cryptoError {
+    case .authenticationFailure:
+      return "暗号データの検証に失敗しました（鍵が一致しないか、データが改ざんされています）"
+    default:
+      return "暗号処理に失敗しました（\(cryptoError)）"
+    }
+  }
+  if let remoteError = error as? RemoteError {
+    switch remoteError {
+    case .authenticationFailed: return "認証に失敗しました"
+    case .invalidHello: return "相手から不正な接続情報を受信しました"
+    case .invalidRecord: return "不正な通信データを受信しました"
+    case .invalidBeacon: return "相手のビーコンが不正です"
+    case .versionMismatch: return "相手のプロトコルバージョンが一致しません"
+    }
+  }
+  let nsError = error as NSError
+  if nsError.domain == NSOSStatusErrorDomain {
+    return "キーチェーンにアクセスできませんでした（OSStatus \(nsError.code)）"
+  }
+  if nsError.domain == NSPOSIXErrorDomain {
+    switch Int32(nsError.code) {
+    case ECONNRESET, ECONNABORTED, EPIPE: return "相手が接続を閉じました"
+    case ETIMEDOUT: return "接続がタイムアウトしました"
+    case ENETUNREACH, EHOSTUNREACH: return "ネットワークに接続できません"
+    default: return "通信エラー (\(nsError.localizedDescription))"
+    }
+  }
+  return error.localizedDescription
+}
+
+private func displayByeReason(_ reason: String) -> String {
+  let sanitized = String(
+    String.UnicodeScalarView(
+      reason.unicodeScalars.map { CharacterSet.controlCharacters.contains($0) ? " " : $0 }))
+  let normalized = sanitized.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+  return normalized.isEmpty ? "なし" : normalized
+}
+
 private func runSecondaryConnection(
   _ socket: SocketTransport,
   identity: HandshakeIdentity,
-  peerNames: PeerNameCache
+  peerNames: PeerNameCache,
+  interface: LinkInterface
 ) throws {
-  let (connection, sas) = try Pairing.authenticate(
-    socket: socket,
-    identity: identity,
-    role: "secondary",
-    approve: approveSAS,
-    peerNameForKey: { peerNames.name(for: $0) })
-  print("認証済み SAS \(sas)。通信要求を待っています")
-  try connection.serveRequests()
+  print("\(socket.remoteAddress ?? "相手") から接続")
+  do {
+    let (connection, sas) = try Pairing.authenticate(
+      socket: socket,
+      identity: identity,
+      role: "secondary",
+      approve: approveSAS,
+      peerNameForKey: { peerNames.name(for: $0) })
+    print("認証済み（SAS \(sas)）。Main からの計測を待っています")
+    let reason = try connection.serveRequests()
+    print(
+      "接続終了（理由: \(displayByeReason(reason))）。次の接続を待っています (\(interface.name), \(Discovery.tcpPort))"
+    )
+  } catch {
+    print(
+      "接続が切れました: \(connectionErrorMessage(error))。次の接続を待っています (\(interface.name), \(Discovery.tcpPort))"
+    )
+    throw error
+  }
 }
 
-private func runSecondary() throws {
+private func runSecondary(interface: LinkInterface) throws {
   let identity = try loadIdentity()
   let listener = try TCPListener(interface: interface)
   let peerNames = PeerNameCache()
@@ -90,12 +143,13 @@ private func runSecondary() throws {
     }
   }
 
-  print("secondary 待受中 (bridge0, 50511)。Ctrl-C で終了")
+  print("secondary 待受中 (\(interface.name), \(Discovery.tcpPort))。Ctrl-C で終了")
   while true {
     do {
       let socket = try listener.accept()
       do {
-        try runSecondaryConnection(socket, identity: identity, peerNames: peerNames)
+        try runSecondaryConnection(
+          socket, identity: identity, peerNames: peerNames, interface: interface)
       } catch {
         fputs("connection ended: \(error)\n", stderr)
       }
@@ -107,13 +161,12 @@ private func runSecondary() throws {
   }
 }
 
-private func runMain() throws {
+private func runMain(interface: LinkInterface, arguments: [String]) throws {
   let identity = try loadIdentity()
-  let arguments = Array(CommandLine.arguments.dropFirst())
   let requestedName = arguments.firstIndex(of: "--peer").flatMap { index in
     index + 1 < arguments.count ? arguments[index + 1] : nil
   }
-  print("bridge0 で peer を検索中…")
+  print("\(interface.name) で peer を検索中…")
 
   let beaconQueue = DispatchQueue(label: "mrprobe.main.beacon")
   let beaconTimer = DispatchSource.makeTimerSource(queue: beaconQueue)
@@ -139,7 +192,10 @@ private func runMain() throws {
   else {
     throw NSError(
       domain: "mrprobe", code: 1,
-      userInfo: [NSLocalizedDescriptionKey: "相手が見つかりません"])
+      userInfo: [
+        NSLocalizedDescriptionKey:
+          "相手が見つかりません (使用インターフェース: \(interface.name)。変更するには --interface NAME を指定してください)"
+      ])
   }
   guard peer.proto == protocolVersion else {
     throw RemoteError.versionMismatch
@@ -197,20 +253,27 @@ private func measureThroughput(_ connection: RecordConnection, mebibytes: Int) t
 }
 
 private func printUsage() {
-  fputs("usage: mrprobe secondary | main [--peer NAME] [--throughput 1024] | forget\n", stderr)
+  fputs(
+    "usage: mrprobe [--interface NAME] secondary | main [--peer NAME] [--throughput 1024] | forget\n",
+    stderr)
 }
 
 do {
-  let arguments = Array(CommandLine.arguments.dropFirst())
-  guard let command = arguments.first else {
+  setvbuf(stdout, nil, _IOLBF, 0)
+  let parsed = try ProbeArguments.parse(Array(CommandLine.arguments.dropFirst()))
+  guard let command = parsed.command else {
     printUsage()
     exit(2)
   }
   switch command {
   case "secondary":
-    try runSecondary()
+    let interface = LinkInterface(name: parsed.interfaceName)
+    try interface.validate()
+    try runSecondary(interface: interface)
   case "main":
-    try runMain()
+    let interface = LinkInterface(name: parsed.interfaceName)
+    try interface.validate()
+    try runMain(interface: interface, arguments: parsed.options)
   case "forget":
     try Pairing.forget()
     print("ペアリングを削除しました")
