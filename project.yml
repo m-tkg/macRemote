@@ -29,12 +29,14 @@ targets:
     sources:
       - path: Sources/MacRemote
         excludes: [VirtualDisplay]
+      - path: Assets.xcassets
     dependencies:
       - target: MacRemoteCore
       - target: MacRemoteVirtualDisplay
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.mtkg.macRemote
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_NSScreenCaptureUsageDescription: macRemote はSecondaryの画面をMainへ転送します。
         INFOPLIST_KEY_NSLocalNetworkUsageDescription: 同じネットワーク上のmacRemoteを検索して接続します。

@@ -139,6 +139,9 @@ final class CoreTests: MemoryStoreTestCase {
     XCTAssertTrue(MainInputShortcut.isLocalControlCommand(keyCode: 3))
     XCTAssertTrue(MainInputShortcut.isLocalControlCommand(keyCode: 34))
     XCTAssertFalse(MainInputShortcut.isLocalControlCommand(keyCode: 8))
+    XCTAssertTrue(InputEvent.isInputModeKey(102))
+    XCTAssertTrue(InputEvent.isInputModeKey(104))
+    XCTAssertFalse(InputEvent.isInputModeKey(55))
     XCTAssertFalse(
       MainInputShortcut.shouldForwardKey(
         keyCode: 3, isDown: true, controlDown: true, commandDown: true))
@@ -151,6 +154,15 @@ final class CoreTests: MemoryStoreTestCase {
     XCTAssertFalse(
       MainInputShortcut.shouldForwardKey(
         keyCode: 34, isDown: false, controlDown: true, commandDown: true))
+  }
+
+  func testInputModeKeySynthesisAfterModifierRelease() {
+    var state = InputModeKeySynthesisState()
+    XCTAssertTrue(state.shouldSynthesizePressOnKeyUp(code: 102, wasForwardedDown: false))
+    state.markReleasedBeforeKeyUp(104)
+    XCTAssertFalse(state.shouldSynthesizePressOnKeyUp(code: 104, wasForwardedDown: false))
+    XCTAssertFalse(state.shouldSynthesizePressOnKeyUp(code: 102, wasForwardedDown: true))
+    XCTAssertFalse(state.shouldSynthesizePressOnKeyUp(code: 55, wasForwardedDown: false))
   }
 
   func testClipboardSyncResetStartsANewConnectionSequence() throws {

@@ -57,21 +57,30 @@ final class CornerHoverTrackingView: NSView {
 
 final class RemoteSurfacePresenter {
   private weak var view: SurfaceView?
-  private var pending: (IOSurface, () -> Void)?
+  private var lastSurface: IOSurface?
 
   func attach(_ view: SurfaceView) {
-    self.view = view
-    if let pending {
-      self.pending = nil
-      display(pending.0, onApplied: pending.1)
+    guard Thread.isMainThread else {
+      DispatchQueue.main.async { [weak self, weak view] in
+        guard let self, let view else { return }
+        self.attach(view)
+      }
+      return
     }
+    self.view = view
+    view.onWindowAttached = { [weak self, weak view] in
+      guard let self, let view else { return }
+      self.restoreLastSurface(in: view)
+    }
+    restoreLastSurface(in: view)
   }
 
   func display(_ surface: IOSurface, onApplied: @escaping () -> Void) {
     DispatchQueue.main.async { [weak self] in
       guard let self else { return }
-      guard let view = self.view else {
-        self.pending = (surface, onApplied)
+      self.lastSurface = surface
+      guard let view = self.view, view.window != nil else {
+        onApplied()
         return
       }
       view.display(surface, onApplied: onApplied)
@@ -79,20 +88,31 @@ final class RemoteSurfacePresenter {
   }
 
   func clear() {
-    pending = nil
+    guard Thread.isMainThread else {
+      DispatchQueue.main.async { [weak self] in self?.clear() }
+      return
+    }
+    lastSurface = nil
     view?.display(nil, onApplied: {})
+  }
+
+  private func restoreLastSurface(in view: SurfaceView) {
+    guard view.window != nil, let lastSurface else { return }
+    view.display(lastSurface, onApplied: {})
   }
 }
 
 final class SurfaceView: NSView {
   private var surface: IOSurface?
   var onInput: ((InputEvent) -> Void)?
+  var onWindowAttached: (() -> Void)?
   var stream: StreamStart?
   private var resignObserver: NSObjectProtocol?
   private var applicationObservers: [NSObjectProtocol] = []
   private var dragMonitorTokens: [Any] = []
   private var activeDrag: (kind: InputEvent.PointerKind, button: UInt8)?
   private var forwardedKeyCodes: Set<UInt16> = []
+  private var inputModeKeySynthesis = InputModeKeySynthesisState()
   private var pressedModifierCodes: Set<UInt16> = []
   private var modifierFlags: UInt64 = 0
   private var capsLockOn = false
@@ -115,6 +135,7 @@ final class SurfaceView: NSView {
 
   override func viewDidMoveToWindow() {
     super.viewDidMoveToWindow()
+    if window != nil { onWindowAttached?() }
     window?.acceptsMouseMovedEvents = true
     if let resignObserver { NotificationCenter.default.removeObserver(resignObserver) }
     for observer in applicationObservers { NotificationCenter.default.removeObserver(observer) }
@@ -259,10 +280,24 @@ final class SurfaceView: NSView {
       return
     }
     let code = UInt16(event.keyCode)
-    if isDown { forwardedKeyCodes.insert(code) } else { forwardedKeyCodes.remove(code) }
+    if isDown { inputModeKeySynthesis.keyDown(code) }
+    if isDown { inputModeKeySynthesis.keyDown(code) }
     let eventFlags =
       (event.cgEvent?.flags.rawValue ?? modifierFlags)
       & InputEvent.allowedModifierFlags
+    // The input method on Main consumes the key-down of Eisu and Kana (also when a tool such as
+    // an IME switching tool posts them), so only the key-up reaches this view. Send a full press so the
+    // input mode also switches on Secondary.
+    let synthesizeInputModePress = !isDown
+      && inputModeKeySynthesis.shouldSynthesizePressOnKeyUp(
+        code: code, wasForwardedDown: forwardedKeyCodes.contains(code))
+    if synthesizeInputModePress {
+      onInput?(
+        .key(
+          timestamp: DispatchTime.now().uptimeNanoseconds,
+          code: code, isDown: true, flags: eventFlags, isRepeat: false))
+    }
+    if isDown { forwardedKeyCodes.insert(code) } else { forwardedKeyCodes.remove(code) }
     onInput?(
       .key(
         timestamp: DispatchTime.now().uptimeNanoseconds,
@@ -278,6 +313,7 @@ final class SurfaceView: NSView {
 
   private func releaseForwardedKeys() {
     for code in forwardedKeyCodes.sorted() where !(54...63).contains(code) {
+      inputModeKeySynthesis.markReleasedBeforeKeyUp(code)
       onInput?(
         .key(
           timestamp: DispatchTime.now().uptimeNanoseconds,
@@ -297,6 +333,7 @@ final class SurfaceView: NSView {
   }
 
   private func sendAllKeysUp() {
+    for code in forwardedKeyCodes { inputModeKeySynthesis.markReleasedBeforeKeyUp(code) }
     onInput?(.allKeysUp(timestamp: DispatchTime.now().uptimeNanoseconds))
     forwardedKeyCodes.removeAll()
   }

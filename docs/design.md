@@ -11,7 +11,13 @@
 - v1 の機能：画面表示、キーボード・マウス・スクロールの操作、テキストのクリップボード共有、再接続。
 - スリープ防止は実装しない（別のアプリで行う）。自動更新なし。バージョンが一致しなければ接続を拒否する。
 - ビルド：XcodeGen（`project.yml`）＋ Makefile。バンドル ID は `com.mtkg.macRemote`。
-- 作る順番：① 通信の土台 → ② 実ディスプレイの転送 → ③ 仮想ディスプレイ → ④ 入力 → ⑤ フルスクリーンとクリップボード → ⑥ 再接続・配布・計測。
+- 作る順番：① 通信の土台 → ② 実ディスプレイの転送 → ③ 仮想ディスプレイ → ④ 入力 → ⑤ フルスクリーンとクリップボード → ⑥ 再接続・配布・計測 → ⑦ 使い勝手。
+
+## ⑦ 使い勝手（二重起動防止・アイコン・メニューバー常駐）
+
+- `com.mtkg.macRemote` は Application Support の `flock` で単一起動にし、二重起動時は終了中でない既存プロセスへ Distributed Notification で表示を依頼する。XCTest ホストでは判定しない。
+- 2台の Mac をケーブルでつないだ角丸アイコンを `Scripts/generate_app_icon.swift` で生成し、アセットカタログに組み込む。
+- メニューバーから状態確認、ウィンドウ表示、Main の接続先選択、切断、終了を行う。ウィンドウを閉じても接続を維持し、非表示時は Dock に出さない。
 
 ## ① 通信の土台（完了）
 
@@ -19,7 +25,9 @@
 
 ```
 project.yml            XcodeGen 定義
-Makefile               gen / build / test / probe
+Makefile               gen / build / test / probe / release / install / deploy / zip
+Assets.xcassets/       AppIcon とメニューバーアイコン
+Scripts/               アイコン生成と Release 署名・パッケージ
 Config/Base.xcconfig   共通設定（コミットする）
 Config/Local.xcconfig  DEVELOPMENT_TEAM など個人設定（.gitignore。無ければアドホック署名でビルドできること）
 Sources/MacRemoteCore/ ネットワーク・暗号・プロトコル（AppKit 非依存）
@@ -207,6 +215,7 @@ Main の表示ウィンドウでのキーボード・マウス・スクロール
 ### Main（取り込み）
 - 表示のビュー（NSView）がファーストレスポンダーのときだけ送る。ウィンドウがキーでなくなったら送らない。
 - キー：keyDown / keyUp / flagsChanged を、仮想キーコード（u16）、押す・離す、修飾キーのフラグ（u64）、自動リピートかどうかで送る。文字ではなくキーコードを送る（入力ソースの変換は Secondary 側に任せる）。
+- Main の入力ソースが Eisu/Kana の keyDown を消費した場合、keyUp で合成した押下を送る。Cmd の解放で先に「全部離す」を送ったキーには合成しない。判定は Core の状態型でテストする。
 - メニューのショートカットも Secondary に送る（`performKeyEquivalent` で横取りする）。Cmd-Q、Cmd-W、Cmd-H、Cmd-M、Cmd-Space なども Secondary に届く。
 - **例外（Main に残す）**：Cmd-Tab と、トラックパッドのジェスチャー（Mission Control、デスクトップの切り替えなど）は OS が先に処理するので、そのまま Main に残る。アプリ自身のショートカットは **Ctrl-Cmd** の組み合わせだけにする（状態表示の切り替えを Ctrl-Cmd-I に変える。⑤のフルスクリーン切り替えは Ctrl-Cmd-F）。これらは送らない。
 - マウス：移動・ドラッグ・ボタンの押す／離す（左・右・その他、ボタン番号、クリック回数）。位置は、映像のピクセル座標（u32 ×2。表示の拡大縮小と黒帯を差し引いて換算）で送る。映像の外では移動を送らない。
@@ -220,12 +229,13 @@ Main の表示ウィンドウでのキーボード・マウス・スクロール
 - 不正なイベント（未知の種類、範囲外の座標・キーコード・ボタン番号）は切断する。
 
 ### Secondary（再生）
-- `CGEvent` を作って `.cghidEventTap` に投げる。アクセシビリティの許可（`AXIsProcessTrustedWithOptions`）が必要。許可がないときは Secondary と Main の両方に「アクセシビリティの許可が必要です」と出し、映像だけ続ける。
+- `CGEvent` を作って `.cghidEventTap` に投げるには、イベント送信の許可（`CGPreflightPostEventAccess` / `CGRequestPostEventAccess`）を使う。許可がないときは映像だけ続け、システム設定の「プライバシーとセキュリティ」から許可できるよう案内する。Secondary は1秒ごとに許可状態を確認し、許可後に Main へ通知する。macOS 27 では新しいアプリにアクセシビリティ全体の許可が出ないため、イベント送信に必要な許可を個別に確認する。
 - 座標は、いま映している画面の `CGDisplayBounds` の原点＋ピクセル÷倍率でグローバル座標（ポイント）に直す。仮想ディスプレイでも実ディスプレイでも同じ。
 - キーは `CGEvent(keyboardEventSource:virtualKey:keyDown:)` に修飾キーのフラグを付ける。マウスはボタンと種類に合ったイベント（左・右・その他のドラッグを区別）とクリック回数を設定する。スクロールはピクセル単位で、連続スクロールの印と phase・momentumPhase を設定する。
 - 押されているキーとボタンを覚えておき、「全部離す」・切断・停止で離す（押しっぱなしを残さない）。
 
 ### テスト
+- Eisu/Kana の単独 keyUp、修飾キー解放後の遅延 keyUp、既に転送した keyDown を Core の単体テストで確認する。
 - 入力イベントの符号化・復号と範囲外の拒否。
 - 座標の換算（表示の拡大縮小・黒帯 → 映像のピクセル → グローバル座標。倍率 1・2、原点が負の画面）。
 - 押されているキー・ボタンの記録と「全部離す」。
@@ -271,7 +281,9 @@ Main の表示ウィンドウでのキーボード・マウス・スクロール
 - 利用者の切断・アプリの終了では、これまでどおりすぐ破棄する。
 
 ### 配布
-- `make release`：Release ビルド（`build/Release/MacRemote.app`）。
+- `make release`：Release ビルド（`build/Release/MacRemote.app`）。署名は一時ディレクトリで検証まで完了してから置き換える。
+- Developer ID 証明書が複数ある場合は `MR_RELEASE_SIGN_IDENTITY` に証明書名またはハッシュを指定する。
+- Release は `MR_RELEASE_SIGN_IDENTITY`（既定 `Developer ID Application`）で Hardened Runtime を有効にして署名し、`get-task-allow` を含めない。
 - `make install`：Release ビルドをこの Mac の `/Applications/MacRemote.app` に入れ替える（起動中なら終了を促して止まる。勝手に終了させない）。
 - `make deploy`：Release ビルドを Secondary の `/Applications/MacRemote.app` に `rsync -a --delete` で送る。送り先は `Config/Local.xcconfig` の `MR_SECONDARY_HOST`（例：`user@host.local`）か、`make deploy SECONDARY=user@host` で指定する。未設定なら説明を出して止まる。ssh の鍵の設定は利用者が行う。
 - `make zip`：Secondary に手で渡すための `build/MacRemote.zip`（`ditto -c -k --keepParent`）を作る。

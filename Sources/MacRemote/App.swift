@@ -1,17 +1,78 @@
 import Darwin
+import AppKit
 import Foundation
 import MacRemoteCore
 import SwiftUI
 
+private let showMainWindowNotification = Notification.Name("com.mtkg.macRemote.showMainWindow")
+
+private final class MacRemoteInstanceLock {
+  static let shared = MacRemoteInstanceLock()
+  private let descriptor: Int32
+  private(set) var isOwner: Bool
+
+  private init() {
+    let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+      .appendingPathComponent("com.mtkg.macRemote", isDirectory: true)
+    do {
+      try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+    } catch {
+      descriptor = -1
+      isOwner = false
+      return
+    }
+    descriptor = open(support.appendingPathComponent("instance.lock").path,
+                      O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
+    isOwner = descriptor >= 0 && flock(descriptor, LOCK_EX | LOCK_NB) == 0
+  }
+
+  func tryAcquire() -> Bool {
+    guard descriptor >= 0 else { return false }
+    guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else { return false }
+    isOwner = true
+    return true
+  }
+
+  deinit {
+    if isOwner { flock(descriptor, LOCK_UN) }
+    if descriptor >= 0 { close(descriptor) }
+  }
+}
+
+private func requestExistingInstanceToShowWindow(bundleIdentifier: String) -> Bool {
+  for _ in 0..<25 {
+    if MacRemoteInstanceLock.shared.tryAcquire() { return true }
+    if let existing = NSRunningApplication.runningApplications(
+      withBundleIdentifier: bundleIdentifier
+    ).first(where: {
+      $0.processIdentifier != ProcessInfo.processInfo.processIdentifier && !$0.isTerminated
+    }) {
+      DistributedNotificationCenter.default().postNotificationName(
+        showMainWindowNotification, object: nil, userInfo: nil, deliverImmediately: true)
+      existing.activate(options: [.activateAllWindows])
+    }
+    usleep(50_000)
+  }
+  return MacRemoteInstanceLock.shared.tryAcquire()
+}
+
 @main
 struct MacRemoteApp: App {
+  @NSApplicationDelegateAdaptor(MacRemoteAppDelegate.self) private var appDelegate
+  @Environment(\.openWindow) private var openWindow
   @StateObject private var settings: AppSettings
   @StateObject private var model: RemoteSessionModel
+  @State private var didStart = false
   private var terminationObserver: NSObjectProtocol?
   private var signalSources: [DispatchSourceSignal] = []
 
   init() {
     let isTestHost = IdentityStoreProvider.isTestHost
+    if !isTestHost, !MacRemoteInstanceLock.shared.isOwner {
+      let acquired = requestExistingInstanceToShowWindow(
+        bundleIdentifier: Bundle.main.bundleIdentifier ?? "com.mtkg.macRemote")
+      if !acquired { Darwin.exit(0) }
+    }
     let defaults =
       isTestHost
       ? UserDefaults(suiteName: "com.mtkg.macRemote.tests.\(UUID().uuidString)") ?? .standard
@@ -39,12 +100,15 @@ struct MacRemoteApp: App {
   }
 
   var body: some Scene {
-    WindowGroup {
-      MainWindow(settings: settings, model: model)
+    Window("macRemote", id: "main") {
+      MainWindow(settings: settings, model: model, appDelegate: appDelegate)
         .frame(minWidth: 780, minHeight: 540)
-        .onDisappear { model.stop() }
         .onAppear {
-          if !IdentityStoreProvider.isTestHost {
+          appDelegate.installMainWindowOpener { openWindow(id: "main") }
+          model.onApprovalRequested = { appDelegate.showMainWindow() }
+          if !IdentityStoreProvider.isTestHost, !didStart {
+            didStart = true
+            NSApp.setActivationPolicy(.regular)
             model.start(settings: settings.snapshot)
           }
         }
@@ -66,6 +130,9 @@ struct MacRemoteApp: App {
         }
     }
     .commands {
+      CommandGroup(replacing: .newItem) {}
+    }
+    .commands {
       CommandMenu("表示") {
         Button("フルスクリーン切替") { model.toggleFullScreen() }
           .keyboardShortcut("f", modifiers: [.control, .command])
@@ -76,12 +143,162 @@ struct MacRemoteApp: App {
         .keyboardShortcut("i", modifiers: [.control, .command])
       }
     }
+    MenuBarExtra {
+      MenuBarContents(model: model, appDelegate: appDelegate)
+    } label: {
+      Image("MenuBarIcon").renderingMode(.template)
+        .onAppear {
+          appDelegate.installMainWindowOpener { openWindow(id: "main") }
+          if !IdentityStoreProvider.isTestHost, !didStart {
+            didStart = true
+            NSApp.setActivationPolicy(.regular)
+            model.start(settings: settings.snapshot)
+          }
+        }
+    }
+    .menuBarExtraStyle(.menu)
+  }
+}
+
+private struct MenuBarContents: View {
+  @ObservedObject var model: RemoteSessionModel
+  let appDelegate: MacRemoteAppDelegate
+  @Environment(\.openWindow) private var openWindow
+
+  var body: some View {
+    Text(model.connected ? "接続中: \(model.remoteName)" : model.status)
+      .lineLimit(1)
+      .onAppear { installWindowOpener() }
+    Divider()
+    Button("ウィンドウを開く") { appDelegate.showMainWindow() }
+    if model.settings.role == .main {
+      if model.peers.isEmpty {
+        Text("接続先を検索中")
+      } else {
+        Menu("接続先") {
+          ForEach(model.peers) { peer in
+            Button("\(peer.name) — 接続") {
+              appDelegate.showMainWindow()
+              model.connect(to: peer)
+            }
+              .disabled(model.connected || model.connecting || !peer.ready || !peer.versionMatches)
+          }
+        }
+        .disabled(model.connected || model.connecting)
+      }
+    }
+    if model.connected || model.connecting || model.reconnecting {
+      Button("切断") { model.disconnect() }
+        .disabled(!model.connected && !model.connecting && !model.reconnecting)
+    }
+    Divider()
+    Button("終了") { NSApp.terminate(nil) }
+      .keyboardShortcut("q")
+  }
+
+  // The menu remains available even when the main Window scene has not appeared yet.
+  func installWindowOpener() {
+    appDelegate.installMainWindowOpener { openWindow(id: "main") }
+  }
+}
+
+private final class MacRemoteAppDelegate: NSObject, NSApplicationDelegate {
+  weak var mainWindow: NSWindow?
+  var openMainWindow: (() -> Void)?
+  private var pendingOpenRequest = false
+  private var activateWhenWindowAppears = false
+
+  func applicationDidFinishLaunching(_ notification: Notification) {
+    NSApp.setActivationPolicy(.regular)
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(windowBecameKey), name: NSWindow.didBecomeKeyNotification,
+      object: nil)
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(windowClosed), name: NSWindow.willCloseNotification, object: nil)
+    DistributedNotificationCenter.default().addObserver(
+      self, selector: #selector(receivedShowMainWindowRequest),
+      name: showMainWindowNotification, object: nil)
+  }
+
+  deinit {
+    DistributedNotificationCenter.default().removeObserver(
+      self, name: showMainWindowNotification, object: nil)
+  }
+
+  func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+  func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+    showMainWindow()
+    return true
+  }
+
+  func installMainWindowOpener(_ opener: @escaping () -> Void) {
+    openMainWindow = opener
+    if pendingOpenRequest {
+      pendingOpenRequest = false
+      showMainWindow()
+    }
+  }
+
+  func setMainWindow(_ window: NSWindow?) {
+    mainWindow = window
+    guard let window, activateWhenWindowAppears else { return }
+    activateWhenWindowAppears = false
+    activate(window)
+  }
+
+  func showMainWindow() {
+    NSApp.setActivationPolicy(.regular)
+    if let window = mainWindow {
+      activate(window)
+      return
+    }
+    activateWhenWindowAppears = true
+    guard let openMainWindow else {
+      pendingOpenRequest = true
+      return
+    }
+    openMainWindow()
+    DispatchQueue.main.async { [weak self] in
+      guard let self else { return }
+      if let window = self.mainWindow { self.activate(window) }
+    }
+  }
+
+  private func activate(_ window: NSWindow) {
+    if window.isMiniaturized { window.deminiaturize(nil) }
+    window.makeKeyAndOrderFront(nil)
+    NSApp.activate()
+  }
+
+  @objc private func receivedShowMainWindowRequest(_ notification: Notification) {
+    showMainWindow()
+  }
+
+  @objc private func windowBecameKey(_ notification: Notification) {
+    guard let window = notification.object as? NSWindow,
+      window.styleMask.contains(.titled)
+    else { return }
+    NSApp.setActivationPolicy(.regular)
+    setMainWindow(window)
+  }
+
+  @objc private func windowClosed(_ notification: Notification) {
+    let closingWindow = notification.object as? NSWindow
+    if closingWindow === mainWindow { mainWindow = nil }
+    DispatchQueue.main.async {
+      let hasVisibleWindow = NSApp.windows.contains {
+        $0 !== closingWindow && $0.isVisible && $0.styleMask.contains(.titled)
+      }
+      if !hasVisibleWindow { NSApp.setActivationPolicy(.accessory) }
+    }
   }
 }
 
 private struct MainWindow: View {
   @ObservedObject var settings: AppSettings
   @ObservedObject var model: RemoteSessionModel
+  let appDelegate: MacRemoteAppDelegate
   @State private var isFullScreen = false
   @State private var hostWindow: NSWindow?
 
@@ -102,10 +319,21 @@ private struct MainWindow: View {
       }
       .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
+    .onAppear {
+      if let hostWindow {
+        appDelegate.setMainWindow(hostWindow)
+        isFullScreen = hostWindow.styleMask.contains(.fullScreen)
+      }
+    }
     .onChange(of: settings.clipboardSharingEnabled) { _, enabled in
       model.setClipboardSharingEnabled(enabled)
     }
-    .background(WindowReader(window: $hostWindow).frame(width: 0, height: 0))
+    .background(
+      WindowReader(window: $hostWindow) { appDelegate.setMainWindow($0) }
+        .frame(width: 0, height: 0))
+    .onChange(of: hostWindow) { _, window in
+      appDelegate.setMainWindow(window)
+    }
     .onReceive(
       NotificationCenter.default.publisher(for: NSWindow.didEnterFullScreenNotification)
     ) { notification in
@@ -128,11 +356,13 @@ private struct MainWindow: View {
 
 private struct WindowReader: NSViewRepresentable {
   @Binding var window: NSWindow?
+  let onWindowChange: (NSWindow?) -> Void
 
   func makeNSView(context: Context) -> WindowReaderView {
     let view = WindowReaderView()
     let binding = $window
     view.onWindowChange = { newWindow in
+      onWindowChange(newWindow)
       DispatchQueue.main.async {
         guard binding.wrappedValue !== newWindow else { return }
         binding.wrappedValue = newWindow
@@ -144,6 +374,7 @@ private struct WindowReader: NSViewRepresentable {
   func updateNSView(_ nsView: WindowReaderView, context: Context) {
     let binding = $window
     nsView.onWindowChange = { newWindow in
+      onWindowChange(newWindow)
       DispatchQueue.main.async {
         guard binding.wrappedValue !== newWindow else { return }
         binding.wrappedValue = newWindow
@@ -220,11 +451,16 @@ private struct SettingsPanel: View {
             .disabled(model.screenPermissionGranted)
           }
           VStack(alignment: .leading, spacing: 4) {
-            Text("アクセシビリティ")
-            Button(model.accessibilityPermissionGranted ? "許可済み" : "許可を確認") {
-              model.requestAccessibilityPermission()
+            Text("キーとマウスの操作の許可")
+            Button(model.inputPostingPermissionGranted ? "許可済み" : "許可を確認") {
+              model.requestInputPostingPermission()
             }
-            .disabled(model.accessibilityPermissionGranted)
+            .disabled(model.inputPostingPermissionGranted)
+            Text("許可の確認が出ない場合は、システム設定 → プライバシーとセキュリティ → アクセシビリティの設定を確認してください")
+              .font(.caption)
+              .foregroundStyle(.secondary)
+              .fixedSize(horizontal: false, vertical: true)
+              .frame(maxWidth: 220, alignment: .leading)
           }
         }
         Spacer(minLength: 0)

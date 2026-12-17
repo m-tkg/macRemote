@@ -1,5 +1,4 @@
 import AppKit
-import ApplicationServices
 import CoreGraphics
 import MacRemoteCore
 
@@ -128,8 +127,6 @@ final class InputReplayer {
   }
 }
 
-func accessibilityInputIsTrusted() -> Bool {
-  AXIsProcessTrustedWithOptions(
-    [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: false]
-      as CFDictionary)
+func canPostInputEvents() -> Bool {
+  CGPreflightPostEventAccess()
 }

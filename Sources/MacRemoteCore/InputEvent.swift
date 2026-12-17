@@ -17,6 +17,17 @@ public enum MainInputShortcut {
 
 /// A validated input event sent from Main to Secondary.
 public enum InputEvent: Equatable {
+  /// Whether the key is the JIS Eisu (102) or Kana (104) key, which switch the input mode.
+  public static func isInputModeKey(_ code: UInt16) -> Bool {
+    code == 102 || code == 104
+  }
+
+  public static func shouldSynthesizeInputModeKeyPressOnKeyUp(
+    code: UInt16, wasForwardedDown: Bool, wasReleasedBeforeKeyUp: Bool
+  ) -> Bool {
+    isInputModeKey(code) && !wasForwardedDown && !wasReleasedBeforeKeyUp
+  }
+
   case key(timestamp: UInt64, code: UInt16, isDown: Bool, flags: UInt64, isRepeat: Bool)
   case flagsChanged(timestamp: UInt64, code: UInt16, isDown: Bool, flags: UInt64)
   case pointer(
@@ -150,6 +161,29 @@ public enum InputEvent: Equatable {
     default:
       throw RemoteError.invalidRecord
     }
+  }
+}
+
+public struct InputModeKeySynthesisState {
+  private var releasedBeforeKeyUp: Set<UInt16> = []
+
+  public init() {}
+
+  public mutating func keyDown(_ code: UInt16) {
+    releasedBeforeKeyUp.remove(code)
+  }
+
+  public mutating func markReleasedBeforeKeyUp(_ code: UInt16) {
+    if InputEvent.isInputModeKey(code) { releasedBeforeKeyUp.insert(code) }
+  }
+
+  public mutating func shouldSynthesizePressOnKeyUp(
+    code: UInt16, wasForwardedDown: Bool
+  ) -> Bool {
+    let wasReleased = releasedBeforeKeyUp.remove(code) != nil
+    return InputEvent.shouldSynthesizeInputModeKeyPressOnKeyUp(
+      code: code, wasForwardedDown: wasForwardedDown,
+      wasReleasedBeforeKeyUp: wasReleased)
   }
 }
 

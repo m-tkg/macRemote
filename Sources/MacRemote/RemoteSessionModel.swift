@@ -1,5 +1,4 @@
 import AppKit
-import ApplicationServices
 import CoreGraphics
 import CryptoKit
 import Foundation
@@ -243,7 +242,7 @@ final class RemoteSessionModel: ObservableObject {
   @Published private(set) var receivedStream: StreamStart?
   @Published private(set) var aspectRatio: CGFloat = 16.0 / 9.0
   @Published private(set) var screenPermissionGranted = false
-  @Published private(set) var accessibilityPermissionGranted = false
+  @Published private(set) var inputPostingPermissionGranted = false
   @Published private(set) var importantNotice: String?
   @Published private(set) var displayTransitioning = false
   @Published private(set) var framesPerSecond = 0.0
@@ -258,6 +257,7 @@ final class RemoteSessionModel: ObservableObject {
   @Published private(set) var senderLatencyP95Text = "—"
   @Published var overlayVisible = true
   @Published private(set) var approvalSAS: String?
+  var onApprovalRequested: (() -> Void)?
   @Published private(set) var availableDisplays: [DisplayDescriptor] = []
   @Published private(set) var selectedDisplay: DisplaySelection?
 
@@ -280,6 +280,7 @@ final class RemoteSessionModel: ObservableObject {
   private var inputQueueGeneration: UInt64 = 0
   private var inputDrainScheduled = false
   private var clipboardPollTimer: DispatchSourceTimer?
+  private var inputPostingPermissionTimer: DispatchSourceTimer?
   private var clipboardPollingConnectionID: ObjectIdentifier?
   private var clipboardSyncState = ClipboardSyncState()
   private let clipboardPasteboard: ClipboardPasteboard
@@ -309,7 +310,7 @@ final class RemoteSessionModel: ObservableObject {
   private var approvalID: UUID?
   private var secondaryClaimID: UUID?
   private var permissionSnapshot = false
-  private var accessibilityPermissionSnapshot = false
+  private var inputPostingPermissionSnapshot = false
   private let identityService: String
   private let peerService: String
   private let beaconPort: UInt16
@@ -361,6 +362,16 @@ final class RemoteSessionModel: ObservableObject {
         ? MemoryClipboardPasteboard() : SystemClipboardPasteboard())
   }
 
+  deinit {
+    if let timer = inputPostingPermissionTimer {
+      let cancel = {
+        timer.setEventHandler {}
+        timer.cancel()
+      }
+      if Thread.isMainThread { cancel() } else { DispatchQueue.main.async(execute: cancel) }
+    }
+  }
+
   var approvalPresented: Binding<Bool> {
     Binding(
       get: { self.approvalSAS != nil },
@@ -375,9 +386,9 @@ final class RemoteSessionModel: ObservableObject {
       return
     }
     screenPermissionGranted = false
-    let hasAccessibility = settings.role == .main || accessibilityInputIsTrusted()
-    setAccessibilityPermissionSnapshot(hasAccessibility)
-    accessibilityPermissionGranted = hasAccessibility
+    let hasInputPostingPermission = settings.role == .main || canPostInputEvents()
+    setInputPostingPermissionSnapshot(hasInputPostingPermission)
+    inputPostingPermissionGranted = hasInputPostingPermission
     setPermissionSnapshot(false)
     stateLock.lock()
     activeRun += 1
@@ -387,7 +398,7 @@ final class RemoteSessionModel: ObservableObject {
     beaconStopSemaphore = stopSemaphore
     stateLock.unlock()
     status = settings.role == .main ? "Secondaryを検索中" : "Secondary待機中"
-    if settings.role == .secondary { scheduleAccessibilityPermissionRefresh(run: run) }
+    if settings.role == .secondary { scheduleInputPostingPermissionRefresh(run: run) }
 
     bootstrapQueue.async { [weak self] in
       guard let self else { return }
@@ -430,6 +441,7 @@ final class RemoteSessionModel: ObservableObject {
 
   func stop() {
     stopClipboardPolling()
+    stopInputPostingPermissionRefresh()
     reconnectWorkItem?.cancel()
     reconnectWorkItem = nil
     reconnectAttempt = 0
@@ -517,49 +529,93 @@ final class RemoteSessionModel: ObservableObject {
     }
   }
 
-  func requestAccessibilityPermission() {
-    let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
-    accessibilityPermissionGranted = AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
-    setAccessibilityPermissionSnapshot(accessibilityPermissionGranted)
-    if !accessibilityPermissionGranted {
-      status = "システム設定でアクセシビリティを許可してください"
+  func requestInputPostingPermission() {
+    inputPostingPermissionGranted = CGRequestPostEventAccess()
+    setInputPostingPermissionSnapshot(inputPostingPermissionGranted)
+    if !inputPostingPermissionGranted {
+      status = "システム設定でキーとマウスの操作を許可してください"
+      if let settingsURL = URL(
+        string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+      {
+        NSWorkspace.shared.open(settingsURL)
+      }
     } else {
-      status = connected ? "接続中: \(remoteName)" : "アクセシビリティを許可済み"
+      status = connected ? "接続中: \(remoteName)" : "キーとマウスの操作を許可済み"
       if let connection = currentConnection().0 {
-        try? connection.send(
-          .control, ControlMessage.notice("アクセシビリティの許可が有効です").encoded)
+        self.sendQueue.async {
+          try? connection.send(
+            .control, ControlMessage.notice("キーとマウスの操作の許可が有効です").encoded)
+        }
       }
     }
-    scheduleAccessibilityPermissionRefresh(run: currentRun())
+    if inputPostingPermissionGranted {
+      stopInputPostingPermissionRefresh()
+    } else {
+      scheduleInputPostingPermissionRefresh(run: currentRun())
+    }
   }
 
   func dismissImportantNotice() { importantNotice = nil }
 
-  private var hasAccessibilityPermission: Bool {
+  private var hasInputPostingPermission: Bool {
     permissionLock.lock()
     defer { permissionLock.unlock() }
-    return accessibilityPermissionSnapshot
+    return inputPostingPermissionSnapshot
   }
 
-  private func setAccessibilityPermissionSnapshot(_ value: Bool) {
+  private func setInputPostingPermissionSnapshot(_ value: Bool) {
     permissionLock.lock()
-    accessibilityPermissionSnapshot = value
+    inputPostingPermissionSnapshot = value
     permissionLock.unlock()
   }
 
-  private func scheduleAccessibilityPermissionRefresh(run: Int) {
-    DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
-      guard let self, self.isRunActive(run), self.settings.role == .secondary else { return }
-      let trusted = accessibilityInputIsTrusted()
-      let previous = self.hasAccessibilityPermission
-      self.setAccessibilityPermissionSnapshot(trusted)
-      self.accessibilityPermissionGranted = trusted
-      if trusted != previous, let connection = self.currentConnection().0 {
-        let notice = trusted ? "アクセシビリティの許可が有効です" : "アクセシビリティの許可が必要です"
-        try? connection.send(.control, ControlMessage.notice(notice).encoded)
-      }
-      if !trusted { self.scheduleAccessibilityPermissionRefresh(run: run) }
+  private func stopInputPostingPermissionRefresh() {
+    guard Thread.isMainThread else {
+      DispatchQueue.main.async { [weak self] in self?.stopInputPostingPermissionRefresh() }
+      return
     }
+    guard let timer = inputPostingPermissionTimer else { return }
+    inputPostingPermissionTimer = nil
+    timer.setEventHandler {}
+    timer.cancel()
+  }
+
+  private func scheduleInputPostingPermissionRefresh(run: Int) {
+    guard Thread.isMainThread else {
+      DispatchQueue.main.async { [weak self] in self?.scheduleInputPostingPermissionRefresh(run: run) }
+      return
+    }
+    guard isRunActive(run), settings.role == .secondary, !hasInputPostingPermission,
+      inputPostingPermissionTimer == nil
+    else { return }
+    let timer = DispatchSource.makeTimerSource(queue: .main)
+    timer.schedule(deadline: .now() + 1, repeating: 1, leeway: .milliseconds(100))
+    timer.setEventHandler { [weak self] in
+      guard let self else { return }
+      guard self.inputPostingPermissionTimer === timer else { return }
+      guard self.isRunActive(run), self.settings.role == .secondary else {
+        self.stopInputPostingPermissionRefresh()
+        return
+      }
+      let trusted = canPostInputEvents()
+      let previous = self.hasInputPostingPermission
+      self.setInputPostingPermissionSnapshot(trusted)
+      self.inputPostingPermissionGranted = trusted
+      if trusted != previous, let connection = self.currentConnection().0 {
+        self.sendQueue.async {
+          try? connection.send(
+            .control, ControlMessage.notice("キーとマウスの操作の許可が有効です").encoded)
+        }
+      }
+      if trusted {
+        if self.status.contains("キーとマウスの操作") {
+          self.status = self.connected ? "接続中: \(self.remoteName)" : "Secondary待機中"
+        }
+        self.stopInputPostingPermissionRefresh()
+      }
+    }
+    inputPostingPermissionTimer = timer
+    timer.resume()
   }
 
   func sendInputEvent(_ event: InputEvent) {
@@ -846,6 +902,9 @@ final class RemoteSessionModel: ObservableObject {
     importantNotice = nil
     connecting = true
     status = "\(peer.name) に接続中"
+    videoLogger.info(
+      "connect start reconnect=\(isReconnectAttempt, privacy: .public) generation=\(attemptGeneration, privacy: .public)"
+    )
     let run = currentRun()
     let currentSettings = settings
     let interface = LinkInterface(name: currentSettings.interfaceName)
@@ -950,15 +1009,60 @@ final class RemoteSessionModel: ObservableObject {
       DispatchQueue.main.async { [weak self] in self?.disconnect() }
       return
     }
+    if reconnecting {
+      cancelReconnect()
+      return
+    }
     stateLock.lock()
     let socket = socketTransport
     let connection = recordConnection
-    if let socket { intentionalSockets.insert(ObjectIdentifier(socket)) }
+    let wasConnecting = connecting
+    var sockets = Array(activeSockets.values)
+    if let socket, !sockets.contains(where: { $0 === socket }) { sockets.append(socket) }
+    guard socket != nil || wasConnecting || !sockets.isEmpty else {
+      stateLock.unlock()
+      return
+    }
+    reconnectWorkItem?.cancel()
+    reconnectWorkItem = nil
+    reconnectGeneration &+= 1
+    for activeSocket in sockets {
+      intentionalSockets.insert(ObjectIdentifier(activeSocket))
+    }
     stateLock.unlock()
-    guard let socket else { return }
-    sendQueue.async {
-      try? connection?.send(.control, ControlMessage.bye("user").encoded)
-      socket.close()
+
+    cancelApproval()
+    if let socket, let connection {
+      sendQueue.async {
+        try? connection.send(.control, ControlMessage.bye("user").encoded)
+        socket.close()
+      }
+      for activeSocket in sockets where activeSocket !== socket { activeSocket.close() }
+    } else {
+      sockets.forEach { $0.close() }
+      if let socket {
+        stateLock.lock()
+        let identifier = ObjectIdentifier(socket)
+        activeSockets.removeValue(forKey: identifier)
+        intentionalSockets.remove(identifier)
+        if socketTransport === socket {
+          socketTransport = nil
+          recordConnection = nil
+        }
+        stateLock.unlock()
+      }
+      connecting = false
+      reconnecting = false
+      connected = false
+      lastPeer = nil
+      displayTransitioning = false
+      importantNotice = nil
+      availableDisplays = []
+      selectedDisplay = nil
+      receivedStream = nil
+      surfacePresenter.clear()
+      inputReplayer.suspend(timestamp: DispatchTime.now().uptimeNanoseconds)
+      status = "切断されました"
     }
   }
 
@@ -1267,9 +1371,9 @@ final class RemoteSessionModel: ObservableObject {
       if !hasScreenPermission {
         try result.0.send(.control, ControlMessage.notice("画面収録の許可が必要です").encoded)
       }
-      if !hasAccessibilityPermission {
+      if !hasInputPostingPermission {
         try result.0.send(
-          .control, ControlMessage.notice("アクセシビリティの許可が必要です").encoded)
+          .control, ControlMessage.notice("キーとマウスの操作の許可が必要です").encoded)
       }
       guard isRunActive(run) else { throw VirtualDisplayError.cancelled }
       configureInputReplayer(
@@ -1289,8 +1393,8 @@ final class RemoteSessionModel: ObservableObject {
       } else {
         publishStatus("画面収録の許可が必要です", run: run)
       }
-      if !hasAccessibilityPermission {
-        publishStatus("アクセシビリティの許可が必要です。映像のみ表示しています", run: run)
+      if !hasInputPostingPermission {
+        publishStatus("キーとマウスの操作の許可が必要です。映像のみ表示しています", run: run)
       }
       let captureState = SecondaryCaptureState(selection: selection, sender: createdSender)
       activeCaptureState = captureState
@@ -1396,10 +1500,12 @@ final class RemoteSessionModel: ObservableObject {
       inputReplayer.suspend(timestamp: DispatchTime.now().uptimeNanoseconds)
     }
     startClipboardPolling(connection: connection, run: run)
+    var secondaryLastRecord = "none"
     do {
       while isRunActive(run) {
         let (channel, payload) = try connection.receive()
         heartbeat.received()
+        secondaryLastRecord = Self.describeRecord(channel, payload)
         if channel == .clipboard {
           try receiveClipboard(payload, run: run)
           continue
@@ -1409,11 +1515,11 @@ final class RemoteSessionModel: ObservableObject {
             throw RemoteError.invalidRecord
           }
           guard isRunActive(run) else { continue }
-          if hasAccessibilityPermission { try inputReplayer.replay(event) }
+          if hasInputPostingPermission { try inputReplayer.replay(event) }
           if case .key(_, _, true, _, _) = event {
             pendingInputSequenceLock.lock()
             if let sequence = pendingSecondaryInputSequence {
-              if hasAccessibilityPermission {
+              if hasInputPostingPermission {
                 if pendingSecondaryInputSequences.count >= 128 {
                   pendingSecondaryInputSequences.removeFirst()
                 }
@@ -1454,6 +1560,9 @@ final class RemoteSessionModel: ObservableObject {
         }
       }
     } catch {
+      videoLogger.error(
+        "secondary disconnect error=\(String(describing: error), privacy: .public) lastRecord=\(secondaryLastRecord, privacy: .public)"
+      )
       let unexpected = !Self.isPeerRequestedDisconnect(error)
       socket.close()
       captureState.senderSnapshot().stop()
@@ -1593,10 +1702,12 @@ final class RemoteSessionModel: ObservableObject {
       stopClipboardPolling()
       displayPool?.abortFrame()
     }
+    var lastRecord = "none"
     do {
       while isRunActive(run) {
         let (channel, payload) = try connection.receive()
         heartbeat.received()
+        lastRecord = Self.describeRecord(channel, payload)
         switch channel {
         case .clipboard:
           try receiveClipboard(payload, run: run)
@@ -1631,7 +1742,7 @@ final class RemoteSessionModel: ObservableObject {
             DispatchQueue.main.async { [weak self] in
               guard let self, self.isRunActive(run) else { return }
               self.status = message
-              if message.contains("アクセシビリティ") || message.contains("仮想ディスプレイ") {
+              if message.contains("キーとマウスの操作") || message.contains("仮想ディスプレイ") {
                 self.importantNotice = message.contains("有効") ? nil : message
               }
             }
@@ -1692,9 +1803,21 @@ final class RemoteSessionModel: ObservableObject {
         }
       }
     } catch {
+      videoLogger.error(
+        "main disconnect error=\(String(describing: error), privacy: .public) lastRecord=\(lastRecord, privacy: .public)"
+      )
       socket.close()
       publishDisconnected(error: error, run: run, socket: socket)
     }
+  }
+
+  private static func describeRecord(_ channel: RecordChannel, _ payload: Data) -> String {
+    if channel == .clipboard || channel == .input {
+      let kind = payload.first.map { String($0) } ?? "none"
+      return "\(channel) len=\(payload.count) type=\(kind)"
+    }
+    let head = payload.prefix(24).map { String(format: "%02x", $0) }.joined()
+    return "\(channel) len=\(payload.count) head=\(head)"
   }
 
   private func makeHeartbeatTimer(
@@ -1854,6 +1977,7 @@ final class RemoteSessionModel: ObservableObject {
       self.approvalLock.unlock()
       guard isCurrent else { return }
       self.approvalSAS = sas
+      self.onApprovalRequested?()
     }
     let deadline = DispatchTime.now().uptimeNanoseconds + 60_000_000_000
     var didSignal = false
@@ -2236,7 +2360,12 @@ final class RemoteSessionModel: ObservableObject {
     }
   }
 
-  private func publishDisconnected(error: Error, run: Int, socket: SocketTransport) {
+  private func publishDisconnected(
+    error: Error, run: Int, socket: SocketTransport, line: Int = #line
+  ) {
+    videoLogger.error(
+      "publishDisconnected from line \(line, privacy: .public) error=\(String(describing: error), privacy: .public) socket=\(String(describing: ObjectIdentifier(socket)), privacy: .public) run=\(run, privacy: .public)"
+    )
     DispatchQueue.main.async { [weak self] in
       guard let self, self.isRunActive(run) else { return }
       self.stateLock.lock()
