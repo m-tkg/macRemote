@@ -6,6 +6,10 @@ public enum TileCompression: UInt8, Equatable {
   case none = 0
   /// LZ4 bytes from Apple's Compression framework.
   case lz4 = 1
+  /// Whole-frame HEVC video. This value is valid for StreamStart, not tile records.
+  case hevc = 2
+  /// UI policy resolved by Main before it is sent on the wire.
+  case automatic = 3
 }
 
 /// Stream dimensions and fixed pixel format announced before video frames.
@@ -19,7 +23,9 @@ public struct StreamStart: Equatable {
 
   /// Creates a BGRA, Display P3 stream with 64-pixel tiles.
   public init(width: UInt32, height: UInt32, compression: TileCompression = .none) throws {
-    guard width > 0, height > 0, width <= 16384, height <= 16384 else {
+    guard width > 0, height > 0, width <= 16384, height <= 16384,
+      compression != .automatic
+    else {
       throw RemoteError.invalidRecord
     }
     self.width = width
@@ -183,7 +189,8 @@ public struct VideoFragment: Equatable {
       let index = videoRead32(base, offset)
       guard
         let compression = TileCompression(
-          rawValue: base.load(fromByteOffset: offset + 4, as: UInt8.self))
+          rawValue: base.load(fromByteOffset: offset + 4, as: UInt8.self)),
+        compression == .none || compression == .lz4
       else {
         throw RemoteError.invalidRecord
       }
@@ -202,6 +209,129 @@ public struct VideoFragment: Equatable {
   public static func == (lhs: VideoFragment, rhs: VideoFragment) -> Bool {
     lhs.packet == rhs.packet
   }
+}
+
+/// A whole HEVC access unit split into bounded video-channel fragments.
+public struct HEVCVideoFragment: Equatable {
+  public static let headerSize = 20
+  public static let maximumPayloadBytes = RecordCipher.maximumPayloadBytes - headerSize
+  public let frame: UInt32
+  public let index: UInt16
+  public let isLast: Bool
+  public let isKeyframe: Bool
+  public let captureTimeNanoseconds: UInt64
+  public let bytes: Data
+
+  public init(frame: UInt32, index: UInt16, isLast: Bool, isKeyframe: Bool,
+              captureTimeNanoseconds: UInt64, bytes: Data) {
+    self.frame = frame
+    self.index = index
+    self.isLast = isLast
+    self.isKeyframe = isKeyframe
+    self.captureTimeNanoseconds = captureTimeNanoseconds
+    self.bytes = bytes
+  }
+
+  public var encoded: Data {
+    var result = Data()
+    result.appendBE(frame)
+    result.appendBE(index)
+    result.append(isLast ? 1 : 0)
+    result.append(isKeyframe ? 1 : 0)
+    result.appendUInt64(captureTimeNanoseconds)
+    result.appendBE(UInt32(bytes.count))
+    result.append(bytes)
+    return result
+  }
+
+  public static func fragments(frame: UInt32, captureTimeNanoseconds: UInt64,
+                               isKeyframe: Bool, bytes: Data) throws -> [Self] {
+    guard !bytes.isEmpty else { throw RemoteError.invalidRecord }
+    let count = (bytes.count + maximumPayloadBytes - 1) / maximumPayloadBytes
+    guard count <= Int(UInt16.max) + 1 else { throw RemoteError.invalidRecord }
+    return (0..<count).map { index in
+      let start = index * maximumPayloadBytes
+      let end = min(bytes.count, start + maximumPayloadBytes)
+      return Self(frame: frame, index: UInt16(index), isLast: index == count - 1,
+                  isKeyframe: isKeyframe, captureTimeNanoseconds: captureTimeNanoseconds,
+                  bytes: Data(bytes[bytes.index(bytes.startIndex, offsetBy: start)..<bytes.index(bytes.startIndex, offsetBy: end)]))
+    }
+  }
+
+  public static func decode(_ data: Data) throws -> Self {
+    let b = [UInt8](data)
+    guard b.count > headerSize, b.count <= RecordCipher.maximumPayloadBytes,
+      b[6] <= 1, b[7] <= 1,
+      let length = UInt32(exactly: b.count - headerSize), length > 0,
+      read32(b, 16) == length
+    else { throw RemoteError.invalidRecord }
+    return Self(frame: read32(b, 0), index: read16(b, 4), isLast: b[6] == 1,
+                isKeyframe: b[7] == 1, captureTimeNanoseconds: read64(b, 8),
+                bytes: Data(b.dropFirst(headerSize)))
+  }
+}
+
+/// Main-side sequence/recovery policy for whole-frame HEVC streams.
+public struct HEVCRecoveryState: Equatable {
+  public enum Action: Equatable { case decode, resetAndDecode, discardAndRequestKeyframe, discard, reject }
+  private var lastDecodedFrame: UInt32?
+  private var lastObservedFrame: UInt32?
+  public private(set) var awaitingKeyframe = false
+  public init() {}
+
+  public mutating func begin(frame: UInt32, isKeyframe: Bool) -> Action {
+    if let lastObservedFrame {
+      guard frame > lastObservedFrame else { return .reject }
+    }
+    lastObservedFrame = frame
+    if let lastDecodedFrame {
+      guard frame > lastDecodedFrame else { return .reject }
+    }
+    if awaitingKeyframe {
+      guard isKeyframe else { return .discard }
+      awaitingKeyframe = false
+      return lastDecodedFrame == nil ? .decode : .resetAndDecode
+    }
+    if let lastDecodedFrame {
+      if frame != lastDecodedFrame &+ 1 {
+        guard isKeyframe else { awaitingKeyframe = true; return .discardAndRequestKeyframe }
+        awaitingKeyframe = false
+        return .resetAndDecode
+      }
+    }
+    if isKeyframe { awaitingKeyframe = false }
+    return .decode
+  }
+
+  /// Invokes the request callback on the exact transition that requires a keyframe.
+  @discardableResult
+  public mutating func begin(
+    frame: UInt32, isKeyframe: Bool, requestKeyframe: () -> Void
+  ) -> Action {
+    let action = begin(frame: frame, isKeyframe: isKeyframe)
+    if action == .discardAndRequestKeyframe { requestKeyframe() }
+    return action
+  }
+
+  public mutating func didDecode(frame: UInt32) { lastDecodedFrame = frame }
+  @discardableResult public mutating func markAwaitingKeyframe() -> Bool {
+    guard !awaitingKeyframe else { return false }
+    awaitingKeyframe = true
+    return true
+  }
+  public mutating func reset() {
+    lastDecodedFrame = nil
+    lastObservedFrame = nil
+    awaitingKeyframe = false
+  }
+}
+
+private func read16(_ b: [UInt8], _ i: Int) -> UInt16 { UInt16(b[i]) << 8 | UInt16(b[i + 1]) }
+private func read32(_ b: [UInt8], _ i: Int) -> UInt32 {
+  b[i..<i + 4].reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+}
+private func read64(_ b: [UInt8], _ i: Int) -> UInt64 {
+  b[i..<i + 8].reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
 }
 
 private func videoRead16(_ bytes: UnsafeRawPointer, _ offset: Int) -> UInt16 {

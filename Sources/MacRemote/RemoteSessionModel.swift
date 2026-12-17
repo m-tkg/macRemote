@@ -50,7 +50,7 @@ private struct QueuedInputEvent {
 }
 
 private struct PeerRequestedDisconnect: LocalizedError {
-  var errorDescription: String? { "相手が接続を閉じました" }
+  var errorDescription: String? { L10n.string("相手が接続を閉じました") }
 }
 
 private final class ConnectionHeartbeat {
@@ -107,11 +107,20 @@ private final class ResultBox<Value> {
 private final class SecondaryCaptureState {
   private let lock = NSLock()
   private var selectionState: DisplaySelectionState
+  private var appliedSelection: DisplaySelection
   private var sender: ScreenCaptureSender
+  private var compression: TileCompression = .none
+  private var bitRateMbps = 50
+  private var maximumInFlight = 3
 
-  init(selection: DisplaySelection, sender: ScreenCaptureSender) {
+  init(selection: DisplaySelection, sender: ScreenCaptureSender, compression: TileCompression,
+       bitRateMbps: Int, maximumInFlight: Int) {
     selectionState = DisplaySelectionState(selection: selection)
+    appliedSelection = selection
     self.sender = sender
+    self.compression = compression
+    self.bitRateMbps = bitRateMbps
+    self.maximumInFlight = maximumInFlight
   }
 
   func request(_ selection: DisplaySelection, list: DisplayList) -> UInt64 {
@@ -133,10 +142,41 @@ private final class SecondaryCaptureState {
     return selectionState.accepts(revision: revision)
   }
 
+  func hasPendingSelection() -> Bool {
+    lock.lock(); defer { lock.unlock() }
+    return selectionState.selection != appliedSelection
+  }
+
+  func markApplied(_ selection: DisplaySelection) {
+    lock.lock(); appliedSelection = selection; lock.unlock()
+  }
+
   func senderSnapshot() -> ScreenCaptureSender {
     lock.lock()
     defer { lock.unlock() }
     return sender
+  }
+
+  func setCompression(_ value: TileCompression, bitRateMbps: Int, maximumInFlight: Int) {
+    lock.lock()
+    compression = value
+    self.bitRateMbps = bitRateMbps
+    self.maximumInFlight = maximumInFlight
+    lock.unlock()
+  }
+
+  func compressionSnapshot() -> TileCompression {
+    lock.lock()
+    defer { lock.unlock() }
+    return compression
+  }
+
+  func bitRateSnapshot() -> Int {
+    lock.lock(); defer { lock.unlock() }; return bitRateMbps
+  }
+
+  func maximumInFlightSnapshot() -> Int {
+    lock.lock(); defer { lock.unlock() }; return maximumInFlight
   }
 
   func replaceSender(_ sender: ScreenCaptureSender) {
@@ -246,13 +286,13 @@ extension BeaconListener: SessionBeaconListener {}
 final class RemoteSessionModel: ObservableObject {
   @Published private(set) var settings = SessionSettings(
     role: .main, interfaceName: NetworkInterfaceSelection.automaticName,
-    compression: .none, maximumInFlight: 3,
+    compression: .automatic, maximumInFlight: 3,
     clipboardSharingEnabled: true)
   @Published private(set) var peers: [DiscoveredPeer] = []
   @Published private(set) var interfaceOptions: [NetworkInterfaceOption] = []
   @Published private(set) var explorationSecondsRemaining: Int?
   @Published private(set) var explorationMessage: String?
-  @Published private(set) var status = "停止中"
+  @Published private(set) var status = L10n.string("停止中")
   @Published private(set) var connected = false
   @Published private(set) var connecting = false
   @Published private(set) var receiveMegabitsPerSecond = 0.0
@@ -275,7 +315,7 @@ final class RemoteSessionModel: ObservableObject {
   @Published private(set) var senderFPS = 0.0
   @Published private(set) var senderLatencyMedianText = "—"
   @Published private(set) var senderLatencyP95Text = "—"
-  @Published var overlayVisible = true
+  @Published var overlayVisible = false
   @Published private(set) var approvalSAS: String?
   var onApprovalRequested: (() -> Void)?
   var onInterfaceSelection: ((String) -> Void)?
@@ -546,7 +586,7 @@ final class RemoteSessionModel: ObservableObject {
     case .timedOut(let originalSelection):
       finishExploration(
         selectedInterfaceName: originalSelection,
-        message: "相手が見つかりませんでした。両方の Mac で『探索』を押してください")
+        message: L10n.string("相手が見つかりませんでした。両方の Mac で『探索』を押してください"))
     }
   }
 
@@ -658,7 +698,7 @@ final class RemoteSessionModel: ObservableObject {
     stateLock.unlock()
     refreshInterfaceOptions()
     if IdentityStoreProvider.isTestHost && !allowsTestSessions {
-      status = "テストホストでは停止中"
+      status = L10n.string("テストホストでは停止中")
       return
     }
     screenPermissionGranted = false
@@ -679,7 +719,7 @@ final class RemoteSessionModel: ObservableObject {
     self.acceptModeWakeSemaphore = acceptModeWakeSemaphore
     self.beaconModeWakeSemaphore = beaconModeWakeSemaphore
     stateLock.unlock()
-    status = settings.role == .main ? "Secondaryを検索中" : "Secondary待機中"
+    status = L10n.string(settings.role == .main ? "Secondaryを検索中" : "Secondary待機中")
     if settings.role == .secondary { scheduleInputPostingPermissionRefresh(run: run) }
 
     bootstrapQueue.async { [weak self] in
@@ -715,7 +755,7 @@ final class RemoteSessionModel: ObservableObject {
         self.keychainReady = false
         self.stateLock.unlock()
         let status = (error as NSError).code
-        self.publishStatus("キーチェーンにアクセスできませんでした（\(status)）", run: run)
+      self.publishStatus(L10n.format("キーチェーンにアクセスできませんでした（%lld）", Int64(status)), run: run)
       }
     }
   }
@@ -727,6 +767,8 @@ final class RemoteSessionModel: ObservableObject {
   func stop() {
     stopClipboardPolling()
     stopInputPostingPermissionRefresh()
+    connectedInterfaceName = nil
+    connectedInterfaceKind = nil
     explorationTimer?.setEventHandler {}
     explorationTimer?.cancel()
     explorationTimer = nil
@@ -813,20 +855,21 @@ final class RemoteSessionModel: ObservableObject {
     peerLock.lock()
     peerNames.removeAll()
     peerLock.unlock()
-    status = "停止中"
+    status = L10n.string("停止中")
   }
 
   func requestScreenPermission() {
     screenPermissionGranted = CGRequestScreenCaptureAccess()
     setPermissionSnapshot(screenPermissionGranted)
     if screenPermissionGranted {
-      status = connected ? "接続中: \(remoteName)" : "画面収録を許可済み。Secondary待機中"
+      status = connected ? L10n.format("接続中: %@", remoteName)
+        : L10n.string("画面収録を許可済み。Secondary待機中")
       stateLock.lock()
       let sender = captureSender
       stateLock.unlock()
       sender?.start()
     } else {
-      status = "システム設定で画面収録を許可してください"
+      status = L10n.string("システム設定で画面収録を許可してください")
     }
   }
 
@@ -835,14 +878,15 @@ final class RemoteSessionModel: ObservableObject {
     inputPostingPermissionGranted = requestedPermission || inputPostingPermissionCheck()
     setInputPostingPermissionSnapshot(inputPostingPermissionGranted)
     if !inputPostingPermissionGranted {
-      status = "システム設定でキーとマウスの操作を許可してください"
+      status = L10n.string("システム設定でキーとマウスの操作を許可してください")
       if let settingsURL = URL(
         string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
       {
         NSWorkspace.shared.open(settingsURL)
       }
     } else {
-      status = connected ? "接続中: \(remoteName)" : "キーとマウスの操作を許可済み"
+      status = connected ? L10n.format("接続中: %@", remoteName)
+        : L10n.string("キーとマウスの操作を許可済み")
       if let connection = currentConnection().0 {
         self.sendQueue.async {
           try? connection.send(
@@ -910,8 +954,10 @@ final class RemoteSessionModel: ObservableObject {
         }
       }
       if trusted {
-        if self.status.contains("キーとマウスの操作") {
-          self.status = self.connected ? "接続中: \(self.remoteName)" : "Secondary待機中"
+        if self.status == L10n.string("キーとマウスの操作を許可済み")
+          || self.status == L10n.string("システム設定でキーとマウスの操作を許可してください") {
+          self.status = self.connected ? L10n.format("接続中: %@", self.remoteName)
+            : L10n.string("Secondary待機中")
         }
         self.stopInputPostingPermissionRefresh()
       }
@@ -965,7 +1011,7 @@ final class RemoteSessionModel: ObservableObject {
 
   func toggleFullScreen() {
     guard settings.role == .main,
-      let window = NSApp.keyWindow ?? NSApp.mainWindow
+      let window = (NSApp.delegate as? MacRemoteAppDelegate)?.mainWindow
     else { return }
     guard connected || window.styleMask.contains(.fullScreen) else { return }
     window.toggleFullScreen(nil)
@@ -992,7 +1038,7 @@ final class RemoteSessionModel: ObservableObject {
         case .unchanged, .ignored:
           break
         case .tooLarge:
-          let notice = "クリップボードが大きすぎるため送りませんでした"
+          let notice = L10n.string("クリップボードが大きすぎるため送りませんでした")
           self.status = notice
           self.importantNotice = notice
         case .send(let message):
@@ -1146,13 +1192,64 @@ final class RemoteSessionModel: ObservableObject {
     displayTransitioning = true
     saveDisplayPreference(valid, list: list)
     resetInputQueue()
+    let videoSettings = currentVideoSettings()
     sendQueue.async { [weak self] in
       guard let self else { return }
       let current = self.currentConnection()
       guard let connection = current.0, self.isRunActive(current.1) else { return }
       try? connection.send(
         .input, InputEvent.allKeysUp(timestamp: DispatchTime.now().uptimeNanoseconds).encoded)
+      try? connection.send(.control, ControlMessage.setCompression(
+        videoSettings.compression, bitRateMbps: videoSettings.bitRateMbps,
+        maximumInFlight: videoSettings.maximumInFlight).encoded)
       try? connection.send(.control, ControlMessage.selectDisplay(valid).encoded)
+    }
+  }
+
+  private var connectedInterfaceName: String?
+  private var connectedInterfaceKind: NetworkInterfaceKind?
+
+  private func currentVideoSettings() -> InitialVideoSettings {
+    let mode = VideoCompressionPolicy.resolve(settings.compression, kind: connectedInterfaceKind)
+    return (try? InitialVideoSettings(
+      compression: mode, bitRateMbps: UInt32(settings.hevcBitrateMbps),
+      maximumInFlight: UInt8(settings.maximumInFlight)))
+      ?? .fallback
+  }
+
+  func updateCompression(_ requested: TileCompression, bitRateMbps: Int = 0,
+                         maximumInFlight: Int? = nil) {
+    guard Thread.isMainThread else {
+      DispatchQueue.main.async { [weak self] in
+        self?.updateCompression(requested, bitRateMbps: bitRateMbps,
+                                maximumInFlight: maximumInFlight)
+      }
+      return
+    }
+    guard settings.role == .main else { return }
+    var updated = settings
+    updated.compression = requested
+    updated.hevcBitrateMbps = [0, 20, 50, 100].contains(bitRateMbps) ? bitRateMbps : 0
+    if let maximumInFlight { updated.maximumInFlight = min(3, max(1, maximumInFlight)) }
+    settings = updated
+    let videoSettings = currentVideoSettings()
+    if connected, let interfaceName = connectedInterfaceName {
+      let modeName = videoSettings.compression == .hevc ? "HEVC"
+        : (videoSettings.compression == .lz4 ? "LZ4" : L10n.string("none"))
+      if let kind = connectedInterfaceKind ?? interfaceKind(for: interfaceName) {
+        status = L10n.format("接続中（%@ — %@）。映像圧縮: %@", interfaceName, kind.title, modeName)
+      } else {
+        status = L10n.format("接続中（%@）。映像圧縮: %@", interfaceName, modeName)
+      }
+    }
+    guard connected else { return }
+    let (connection, run) = currentConnection()
+    guard let connection else { return }
+    sendQueue.async { [weak self] in
+      guard let self, self.isRunActive(run) else { return }
+      try? connection.send(.control, ControlMessage.setCompression(
+        videoSettings.compression, bitRateMbps: videoSettings.bitRateMbps,
+        maximumInFlight: videoSettings.maximumInFlight).encoded)
     }
   }
 
@@ -1222,17 +1319,22 @@ final class RemoteSessionModel: ObservableObject {
     displayTransitioning = true
     importantNotice = nil
     connecting = true
-    status = "\(peer.name) に接続中"
+    status = L10n.format("%@ に接続中", peer.name)
     videoLogger.info(
       "connect start generation=\(attemptGeneration, privacy: .public)"
     )
+    connectedInterfaceName = interface.name
+    connectedInterfaceKind = interface.kind ?? candidateInterfaces
+      .first(where: { $0.name == interface.name })?.kind ?? interfaceKind(for: interface.name)
     let run = currentRun()
     let request: DisplayRequest
     do {
       request = try Self.displayRequest(for: NSScreen.main ?? NSScreen.screens.first)
     } catch {
+      connectedInterfaceName = nil
+      connectedInterfaceKind = nil
       connecting = false
-      status = "画面サイズを取得できませんでした: \(error.localizedDescription)"
+      status = L10n.format("画面サイズを取得できませんでした: %@", error.localizedDescription)
       displayTransitioning = false
       return
     }
@@ -1421,7 +1523,7 @@ final class RemoteSessionModel: ObservableObject {
   private static func noInterfaceMessage(_ configuredName: String) -> String {
     configuredName.lowercased() == NetworkInterfaceSelection.automaticName
       ? NetworkInterfaceSelection.noCableMessage
-      : "ネットワークインターフェース \(configuredName) を利用できません"
+      : L10n.format("ネットワークインターフェース %@ を利用できません", configuredName)
   }
   private func publishStatusUnlessConnected(_ value: String, run: Int) {
     DispatchQueue.main.async { [weak self] in
@@ -1439,12 +1541,12 @@ final class RemoteSessionModel: ObservableObject {
       interface.kind.map { "\(interface.name) — \($0.title)" } ?? interface.name
     }.joined(separator: ", ")
     if sorted.contains(where: { $0.kind?.isLAN == true }) {
-      return "\(label)で待ち受け中。LAN 経由のため速度が落ちます。圧縮は lz4 を推奨"
+      return L10n.format("%@で待ち受け中。圧縮方式は Main の設定に従います", label)
     }
     guard showUSBWarning, !sorted.contains(where: { $0.name == "bridge0" }) else {
-      return "\(label)で待ち受け中"
+      return L10n.format("%@で待ち受け中", label)
     }
-    return "\(label)で待ち受け中。USB 接続のため速度が落ちることがあります"
+    return L10n.format("%@で待ち受け中。USB 接続のため速度が落ちることがあります", label)
   }
   private func currentInterfaceCandidates() -> [LinkInterface] {
     stateLock.lock()
@@ -1533,7 +1635,7 @@ final class RemoteSessionModel: ObservableObject {
             created.updateInterfaces(interfaces)
           } catch {
             self.publishStatusUnlessConnected(
-              "ビーコン受信を開始できません: \(error.localizedDescription)", run: run)
+              L10n.format("ビーコン受信を開始できません: %@", error.localizedDescription), run: run)
             _ = stopSemaphore.wait(timeout: .now() + 0.5)
             continue
           }
@@ -1562,7 +1664,7 @@ final class RemoteSessionModel: ObservableObject {
                   interface.kind.map { "\(interface.name) — \($0.title)" } ?? interface.name
                 }
                 self.publishStatusUnlessConnected(
-                  "Secondaryを検索中（\(interfaceLabels.joined(separator: ", "))）",
+                  L10n.format("Secondaryを検索中（%@）", interfaceLabels.joined(separator: ", ")),
                   run: run)
               }
             }
@@ -1625,7 +1727,7 @@ final class RemoteSessionModel: ObservableObject {
           self.stateLock.lock()
           if self.activeRun == run { self.beaconListeners.removeAll() }
           self.stateLock.unlock()
-          self.publishStatusUnlessConnected("検索中: \(error.localizedDescription)", run: run)
+          self.publishStatusUnlessConnected(L10n.format("検索中: %@", error.localizedDescription), run: run)
           _ = stopSemaphore.wait(timeout: .now() + 0.5)
         }
       }
@@ -1705,7 +1807,8 @@ final class RemoteSessionModel: ObservableObject {
               .map { "\($0.key): \($0.value)" }.joined(separator: ", ")
             if listeners.isEmpty {
               let message = failures.isEmpty
-                ? Self.noInterfaceMessage(mode.configuredName) : "待ち受けエラー: \(failures)"
+                ? Self.noInterfaceMessage(mode.configuredName)
+                : L10n.format("待ち受けエラー: %@", failures)
               self.publishStatusUnlessConnected(message, run: run)
               _ = acceptModeWakeSemaphore.wait(timeout: .now() + 0.5)
               continue
@@ -1715,7 +1818,8 @@ final class RemoteSessionModel: ObservableObject {
               showUSBWarning: mode.configuredName.lowercased()
                 == NetworkInterfaceSelection.automaticName)
             self.publishStatusUnlessConnected(
-              failures.isEmpty ? waitingStatus : "\(waitingStatus)。待ち受けエラー: \(failures)",
+              failures.isEmpty ? waitingStatus
+                : L10n.format("%@。待ち受けエラー: %@", waitingStatus, failures),
               run: run)
           } catch {
             listeners.values.forEach { $0.close() }
@@ -1762,7 +1866,7 @@ final class RemoteSessionModel: ObservableObject {
           } catch {
             guard self.isRunActive(run) else { return }
             self.publishStatusUnlessConnected(
-              "接続待機中 (\(interfaceName)): \(error.localizedDescription)", run: run)
+              L10n.format("接続待機中 (%@): %@", interfaceName, error.localizedDescription), run: run)
             listener.close()
             listeners.removeValue(forKey: interfaceName)
             listenerSignatures.removeValue(forKey: interfaceName)
@@ -1843,7 +1947,12 @@ final class RemoteSessionModel: ObservableObject {
         makeList: { [weak self] in try? self?.currentDisplayList() })
       displayMonitor.start()
       defer { displayMonitor.stop() }
-      let requestedSelection = try DisplayNegotiation.receiveSelection(over: result.0)
+      let setup = try DisplayNegotiation.receiveSetup(over: result.0)
+      var sessionSettings = settings
+      sessionSettings.compression = setup.videoSettings.compression
+      sessionSettings.hevcBitrateMbps = Int(setup.videoSettings.bitRateMbps)
+      sessionSettings.maximumInFlight = Int(setup.videoSettings.maximumInFlight)
+      let requestedSelection = setup.selection
       selectionAccepted = true
       var selection = DisplaySelectionResolver.valid(requestedSelection, in: initialList)
       var requestedDisplay: SCDisplay?
@@ -1920,7 +2029,7 @@ final class RemoteSessionModel: ObservableObject {
       configureInputReplayer(
         display: requestedDisplay, pixelSize: requestedPixelSize)
       let createdSender = makeSecondarySender(
-        connection: result.0, socket: socket, settings: settings, run: run,
+        connection: result.0, socket: socket, settings: sessionSettings, run: run,
         requestedDisplay: requestedDisplay, requestedDisplayScale: UInt32(request.scale),
         requestedPixelSize: requestedPixelSize)
       guard installConnection(result.0, socket: socket, sender: createdSender, run: run) else {
@@ -1932,20 +2041,22 @@ final class RemoteSessionModel: ObservableObject {
       if hasScreenPermission {
         createdSender.start()
       } else {
-        publishStatus("画面収録の許可が必要です", run: run)
+        publishStatus(L10n.string("画面収録の許可が必要です"), run: run)
       }
       if !hasInputPostingPermission {
-        publishStatus("キーとマウスの操作の許可が必要です。映像のみ表示しています", run: run)
+        publishStatus(L10n.string("キーとマウスの操作の許可が必要です。映像のみ表示しています"), run: run)
       }
-      let captureState = SecondaryCaptureState(selection: selection, sender: createdSender)
+      let captureState = SecondaryCaptureState(selection: selection, sender: createdSender,
+        compression: sessionSettings.compression, bitRateMbps: sessionSettings.hevcBitrateMbps,
+        maximumInFlight: sessionSettings.maximumInFlight)
       activeCaptureState = captureState
       preserveVirtualDisplay = receiveSecondary(
         connection: result.0, socket: socket, captureState: captureState, request: request,
-        initialList: initialList, settings: settings, run: run)
+        initialList: initialList, settings: sessionSettings, run: run)
     } catch {
       socket.close()
       untrackSocket(socket)
-      publishStatus("接続待機中: \(error.localizedDescription)", run: run)
+      publishStatus(L10n.format("接続待機中: %@", error.localizedDescription), run: run)
     }
   }
   private func makeSecondarySender(
@@ -1955,8 +2066,9 @@ final class RemoteSessionModel: ObservableObject {
   ) -> ScreenCaptureSender {
     ScreenCaptureSender(
       connection: connection,
-      compression: settings.compression,
+      compression: settings.compression == .automatic ? .none : settings.compression,
       maximumInFlight: settings.maximumInFlight,
+      hevcBitrateMbps: settings.hevcBitrateMbps,
       requestedDisplay: requestedDisplay,
       requestedDisplayScale: requestedPixelSize == nil
         ? nil : CGFloat(requestedDisplayScale ?? 1),
@@ -2040,12 +2152,12 @@ final class RemoteSessionModel: ObservableObject {
             try beaconBroadcaster(data, interface, beaconPort, beaconDestinationAddress)
           } catch {
             publishStatusUnlessConnected(
-              "ビーコン送信エラー (\(interface.name)): \(error.localizedDescription)", run: run)
+              L10n.format("ビーコン送信エラー (%@): %@", interface.name, error.localizedDescription), run: run)
           }
         }
         } catch {
           publishStatusUnlessConnected(
-            "ビーコンを作成できませんでした: \(error.localizedDescription)", run: run)
+            L10n.format("ビーコンを作成できませんでした: %@", error.localizedDescription), run: run)
         }
       }
       _ = modeWakeSemaphore.wait(timeout: .now() + 1)
@@ -2108,17 +2220,54 @@ final class RemoteSessionModel: ObservableObject {
           break
         case .frameAck(let frame):
           captureState.acknowledge(frame)
+          case .setCompression(let compression, let bitRateMbps, let maximumInFlight):
+            guard settings.role == .secondary, compression != .automatic else {
+              throw RemoteError.invalidRecord
+            }
+            captureState.setCompression(compression, bitRateMbps: Int(bitRateMbps),
+                                        maximumInFlight: Int(maximumInFlight))
+            let list = (try? currentDisplayList()) ?? initialList
+            guard let currentSelection = captureState.snapshot().0 else {
+              throw RemoteError.invalidRecord
+            }
+            let revision = captureState.request(currentSelection, list: list)
+            var updatedSettings = settings
+            updatedSettings.compression = compression
+            updatedSettings.hevcBitrateMbps = captureState.bitRateSnapshot()
+            updatedSettings.maximumInFlight = captureState.maximumInFlightSnapshot()
+            if captureState.hasPendingSelection() {
+              displayQueue.asyncAfter(deadline: .now() + .milliseconds(100)) { [weak self] in
+                guard let self, captureState.accepts(revision), self.isRunActive(run) else { return }
+                self.reconfigureSecondary(
+                  requested: currentSelection, revision: revision, captureState: captureState,
+                  request: request, list: list, connection: connection, socket: socket,
+                  settings: updatedSettings, run: run)
+              }
+            } else {
+              displayQueue.asyncAfter(deadline: .now() + .milliseconds(100)) { [weak self] in
+                guard let self, captureState.accepts(revision), self.isRunActive(run) else { return }
+                self.reconfigureSecondaryVideo(
+                  revision: revision, captureState: captureState, request: request,
+                  connection: connection, socket: socket, settings: updatedSettings, run: run)
+              }
+            }
+          case .requestKeyframe:
+            captureState.senderSnapshot().requestKeyframe()
         case .bye:
           throw PeerRequestedDisconnect()
         case .selectDisplay(let requested):
           let latestList = (try? currentDisplayList()) ?? initialList
           let revision = captureState.request(requested, list: latestList)
+          var updatedSettings = settings
+          updatedSettings.compression = captureState.compressionSnapshot()
+          updatedSettings.hevcBitrateMbps = captureState.bitRateSnapshot()
+          updatedSettings.maximumInFlight = captureState.maximumInFlightSnapshot()
           displayQueue.asyncAfter(deadline: .now() + .milliseconds(100)) { [weak self] in
             guard let self, captureState.accepts(revision), self.isRunActive(run) else { return }
             self.reconfigureSecondary(
               requested: captureState.snapshot().0 ?? requested, revision: revision,
               captureState: captureState, request: request, list: latestList,
-              connection: connection, socket: socket, settings: settings, run: run)
+              connection: connection, socket: socket, settings: updatedSettings, run: run)
           }
         default:
           throw RemoteError.invalidRecord
@@ -2192,7 +2341,7 @@ final class RemoteSessionModel: ObservableObject {
             .control, ControlMessage.notice("選択した画面が見つからないためメイン画面に切り替えました").encoded)
         }
       } catch {
-        try? connection.send(.control, ControlMessage.notice(error.localizedDescription).encoded)
+        try? connection.send(.control, ControlMessage.notice("画面一覧の取得に失敗しました").encoded)
         return
       }
     }
@@ -2215,6 +2364,31 @@ final class RemoteSessionModel: ObservableObject {
       if let createdVirtualDisplay { discardVirtualDisplay(createdVirtualDisplay, run: run) }
       return
     }
+    sender.start()
+    captureState.markApplied(selection)
+  }
+
+  private func reconfigureSecondaryVideo(
+    revision: UInt64, captureState: SecondaryCaptureState, request: DisplayRequest,
+    connection: RecordConnection,
+    socket: SocketTransport, settings: SessionSettings, run: Int
+  ) {
+    guard captureState.accepts(revision), isRunActive(run), isInstalledSocket(socket) else { return }
+    let previous = captureState.senderSnapshot()
+    let display = previous.captureDisplay
+    let pixelSize = previous.capturePixelSize
+    previous.stopAndWait()
+    let nextFrame = previous.nextFrameNumber
+    guard captureState.accepts(revision), isRunActive(run), isInstalledSocket(socket) else { return }
+    let sender = makeSecondarySender(
+      connection: connection, socket: socket, settings: settings, run: run,
+      requestedDisplay: display,
+      requestedDisplayScale: pixelSize == nil ? nil : UInt32(request.scale),
+      requestedPixelSize: pixelSize, initialFrameNumber: nextFrame)
+    captureState.replaceSender(sender)
+    guard installConnection(connection, socket: socket, sender: sender, run: run,
+                            requireInstalledSocket: true)
+    else { sender.stop(); return }
     sender.start()
   }
 
@@ -2262,10 +2436,31 @@ final class RemoteSessionModel: ObservableObject {
       startImmediately: false)
     defer { heartbeatTimer.cancel() }
     var displayPool: IOSurfaceFramePool?
+    var activeStream: StreamStart?
+    var hevcDecoder: HEVCDecoder?
+    var hevcFragments: [Data] = []
+    var hevcFrame: UInt32?
+    var hevcDiscardFrame: UInt32?
+    var hevcNextIndex: UInt16 = 0
+    var hevcKeyframe = false
+    var hevcCaptureTime: UInt64 = 0
+    var hevcRecovery = HEVCRecoveryState()
+    let acknowledgeHEVC: (UInt32) -> Void = { [weak self] frame in
+      self?.sendQueue.async { try? connection.send(.control, ControlMessage.frameAck(frame).encoded) }
+    }
+    let sendHEVCKeyframeRequest: () -> Void = { [weak self] in
+      guard let self else { return }
+      self.sendQueue.async { try? connection.send(.control, ControlMessage.requestKeyframe.encoded) }
+    }
+    let requestHEVCKeyframeIfNeeded: () -> Void = {
+      guard hevcRecovery.markAwaitingKeyframe() else { return }
+      sendHEVCKeyframeRequest()
+    }
     var receivedInitialDisplayList = false
     defer {
       stopClipboardPolling()
       displayPool?.abortFrame()
+      hevcDecoder?.invalidate()
     }
     var lastRecord = "none"
     do {
@@ -2289,7 +2484,26 @@ final class RemoteSessionModel: ObservableObject {
           case .streamStart(let stream):
             heartbeat.start()
             displayPool?.abortFrame()
-            displayPool = try IOSurfaceFramePool(stream: stream)
+            hevcDecoder?.invalidate()
+            activeStream = stream
+            if stream.compression == .hevc {
+              displayPool = nil
+              hevcDecoder = HEVCDecoder(width: Int(stream.width), height: Int(stream.height))
+              hevcFragments.removeAll()
+              hevcFrame = nil
+              hevcDiscardFrame = nil
+              hevcRecovery.reset()
+            } else {
+              guard stream.compression == .none || stream.compression == .lz4 else {
+                throw RemoteError.invalidRecord
+              }
+              hevcDecoder = nil
+              hevcFragments.removeAll()
+              hevcFrame = nil
+              hevcDiscardFrame = nil
+              hevcRecovery.reset()
+              displayPool = try IOSurfaceFramePool(stream: stream)
+            }
             DispatchQueue.main.async { [weak self] in
               guard let self, self.isRunActive(run) else { return }
               self.receivedStream = stream
@@ -2303,12 +2517,18 @@ final class RemoteSessionModel: ObservableObject {
               self.senderLatencyMedianText = Self.milliseconds(median)
               self.senderLatencyP95Text = Self.milliseconds(p95)
             }
-          case .notice(let message):
+          case .notice(let notice):
             DispatchQueue.main.async { [weak self] in
               guard let self, self.isRunActive(run) else { return }
-              self.status = message
-              if message.contains("キーとマウスの操作") || message.contains("仮想ディスプレイ") {
-                self.importantNotice = message.contains("有効") ? nil : message
+              let localizedMessage = L10n.peerNotice(notice.key, arguments: notice.arguments)
+              self.status = localizedMessage
+              let isPermissionNotice = notice.key == "キーとマウスの操作の許可が有効です"
+                || notice.key == "キーとマウスの操作の許可が必要です"
+              let isDisplayNotice = notice.key == "仮想ディスプレイを作成できないためメイン画面に切り替えます"
+                || notice.key == "選択した画面が見つからないためメイン画面に切り替えました"
+              if notice.arguments.isEmpty && (isPermissionNotice || isDisplayNotice) {
+                self.importantNotice = notice.key == "キーとマウスの操作の許可が有効です"
+                  ? nil : localizedMessage
               }
             }
           case .displayList(let list):
@@ -2332,7 +2552,7 @@ final class RemoteSessionModel: ObservableObject {
             if decision.releaseAllKeys {
               DispatchQueue.main.async { [weak self] in
                 guard let self, self.isRunActive(run) else { return }
-                self.status = "選択した画面が外れたためメイン画面に切り替えました"
+                self.status = L10n.string("選択した画面が外れたためメイン画面に切り替えました")
                 self.displayTransitioning = true
               }
             }
@@ -2341,8 +2561,14 @@ final class RemoteSessionModel: ObservableObject {
               DispatchQueue.main.sync { [weak self] in
                 self?.displayTransitioning = true
               }
-              sendQueue.sync {
-                try? DisplayNegotiation.send(decision, over: connection)
+              var videoSettings = InitialVideoSettings.fallback
+              DispatchQueue.main.sync { [weak self] in
+                guard let self, self.isRunActive(run) else { return }
+                videoSettings = self.currentVideoSettings()
+              }
+              try sendQueue.sync {
+                try DisplayNegotiation.send(decision, over: connection,
+                                            videoSettings: videoSettings)
               }
             }
             startClipboardPolling(connection: connection, run: run)
@@ -2353,6 +2579,77 @@ final class RemoteSessionModel: ObservableObject {
           }
         case .video:
           recordReceivedVideoBytes(payload.count)
+          if activeStream?.compression == .hevc {
+            guard let fragment = try? HEVCVideoFragment.decode(payload) else {
+              throw RemoteError.invalidRecord
+            }
+            if fragment.index == 0 {
+              if let incompleteFrame = hevcFrame, incompleteFrame != fragment.frame {
+                acknowledgeHEVC(incompleteFrame)
+                requestHEVCKeyframeIfNeeded()
+              }
+              hevcFragments.removeAll(keepingCapacity: true)
+              hevcDiscardFrame = nil
+              hevcFrame = fragment.frame
+              hevcNextIndex = 0
+              hevcKeyframe = fragment.isKeyframe
+              hevcCaptureTime = fragment.captureTimeNanoseconds
+              switch beginMainHEVCFrame(recovery: &hevcRecovery, frame: fragment.frame,
+                                        isKeyframe: fragment.isKeyframe,
+                                        requestKeyframe: sendHEVCKeyframeRequest) {
+              case .decode:
+                break
+              case .resetAndDecode:
+                guard let stream = activeStream else { throw RemoteError.invalidRecord }
+                hevcDecoder?.invalidate()
+                hevcDecoder = HEVCDecoder(width: Int(stream.width), height: Int(stream.height))
+              case .discardAndRequestKeyframe:
+                hevcDiscardFrame = fragment.frame
+              case .discard:
+                hevcDiscardFrame = fragment.frame
+              case .reject:
+                throw RemoteError.invalidRecord
+              }
+            }
+            let assembledBytes = hevcFragments.reduce(0) { $0 + $1.count }
+            guard hevcFrame == fragment.frame, fragment.index == hevcNextIndex,
+              fragment.isKeyframe == hevcKeyframe,
+              fragment.captureTimeNanoseconds == hevcCaptureTime,
+              hevcNextIndex < 64,
+              fragment.bytes.count <= 64 * 1024 * 1024 - assembledBytes
+            else { throw RemoteError.invalidRecord }
+            hevcFragments.append(fragment.bytes)
+            hevcNextIndex &+= 1
+            if fragment.isLast {
+              if hevcDiscardFrame == fragment.frame {
+                acknowledgeHEVC(fragment.frame)
+                hevcFrame = nil
+                hevcDiscardFrame = nil
+                hevcFragments.removeAll(keepingCapacity: true)
+                continue
+              }
+              let encoded = hevcFragments.reduce(into: Data()) { $0.append($1) }
+              let decodeStart = DispatchTime.now().uptimeNanoseconds
+              guard let hevcDecoder,
+                let decoded = try? hevcDecoder.decode(encoded, isKeyframe: hevcKeyframe),
+                let surface = decoded.surface
+              else {
+                acknowledgeHEVC(fragment.frame)
+                requestHEVCKeyframeIfNeeded()
+                hevcFrame = nil
+                hevcFragments.removeAll(keepingCapacity: true)
+                continue
+              }
+              let decodedAt = DispatchTime.now().uptimeNanoseconds
+              recordMainFrame(decodeNanoseconds: decodedAt &- decodeStart)
+              showFrame(surface, pixelBuffer: decoded.pixelBuffer, frame: fragment.frame, decodedAt: decodedAt,
+                        connection: connection, socket: socket, run: run)
+              hevcRecovery.didDecode(frame: fragment.frame)
+              hevcFrame = nil
+              hevcFragments.removeAll(keepingCapacity: true)
+            }
+            continue
+          }
           guard let displayPool else { throw RemoteError.invalidRecord }
           let decodeStart = DispatchTime.now().uptimeNanoseconds
           let fragment = try VideoFragment.decode(payload)
@@ -2374,6 +2671,13 @@ final class RemoteSessionModel: ObservableObject {
       socket.close()
       publishDisconnected(error: error, run: run, socket: socket)
     }
+  }
+
+  func beginMainHEVCFrame(
+    recovery: inout HEVCRecoveryState, frame: UInt32, isKeyframe: Bool,
+    requestKeyframe: () -> Void
+  ) -> HEVCRecoveryState.Action {
+    recovery.begin(frame: frame, isKeyframe: isKeyframe, requestKeyframe: requestKeyframe)
   }
 
   private static func describeRecord(_ channel: RecordChannel, _ payload: Data) -> String {
@@ -2486,11 +2790,11 @@ final class RemoteSessionModel: ObservableObject {
   }
 
   private func showFrame(
-    _ surface: IOSurface, frame: UInt32, decodedAt: UInt64, connection: RecordConnection,
+    _ surface: IOSurface, pixelBuffer: CVPixelBuffer? = nil, frame: UInt32, decodedAt: UInt64, connection: RecordConnection,
     socket: SocketTransport, run: Int
   ) {
     guard isRunActive(run) else { return }
-    surfacePresenter.display(surface) { [weak self] in
+    surfacePresenter.display(surface, retaining: pixelBuffer) { [weak self] in
       guard let self else { return }
       let elapsed = DispatchTime.now().uptimeNanoseconds &- decodedAt
       self.mainStatistics.recordDisplay(nanoseconds: elapsed)
@@ -2909,24 +3213,34 @@ final class RemoteSessionModel: ObservableObject {
       self.connected = true
       self.remoteName = name
       self.explorationMessage = nil
+      if self.settings.role == .main, let interfaceName {
+        self.connectedInterfaceName = interfaceName
+      }
       if let interfaceName {
-        let kind = self.interfaceKind(for: interfaceName)
+        let kind = self.connectedInterfaceKind ?? self.interfaceKind(for: interfaceName)
+        self.connectedInterfaceKind = kind
         let label = kind.map { "\(interfaceName) — \($0.title)" } ?? interfaceName
         if kind?.isLAN == true {
-          self.status = "接続中（\(label)）。LAN 経由のため速度が落ちます。圧縮は lz4 を推奨"
+          let mode = VideoCompressionPolicy.resolve(
+            self.settings.compression, kind: kind)
+          let modeName = mode == .hevc ? "HEVC" : (mode == .lz4 ? "LZ4" : L10n.string("none"))
+          self.status = L10n.format("接続中（%@）。映像圧縮: %@", label, modeName)
         } else if self.interfaceModeSnapshot().configuredName.lowercased()
           == NetworkInterfaceSelection.automaticName,
           kind == .usb
         {
-          self.status = "接続中（\(label)。USB 接続のため速度が落ちることがあります）"
+          self.status = L10n.format("接続中（%@。USB 接続のため速度が落ちることがあります）", label)
         } else {
-          self.status = "接続中（\(label)）"
+          self.status = L10n.format("接続中（%@）", label)
         }
         if self.settings.role == .secondary {
           self.adoptSecondaryConnectionInterface(interfaceName)
         }
       } else {
-        self.status = "接続中"
+        self.status = L10n.string("接続中")
+      }
+      if self.settings.role == .secondary {
+        self.status = L10n.string("接続中。映像の設定: Main に従う")
       }
     }
   }
@@ -2934,6 +3248,8 @@ final class RemoteSessionModel: ObservableObject {
   func returnToPeerList(error: Error?, userInitiated: Bool) {
     connected = false
     connecting = false
+    connectedInterfaceName = nil
+    connectedInterfaceKind = nil
     displayTransitioning = false
     remoteName = ""
     importantNotice = nil
@@ -2943,11 +3259,11 @@ final class RemoteSessionModel: ObservableObject {
     surfacePresenter.clear()
     resetStatistics()
     if userInitiated {
-      status = "切断されました"
+      status = L10n.string("切断されました")
     } else if let error {
-      status = "切断されました: \(error.localizedDescription)"
+      status = L10n.format("切断されました: %@", error.localizedDescription)
     } else {
-      status = "切断されました"
+      status = L10n.string("切断されました")
     }
   }
 

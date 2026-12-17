@@ -139,12 +139,14 @@ public struct LinkInterface {
     guard index != 0, if_nametoindex(name) == index else {
       throw NSError(
         domain: "LinkInterface", code: 1,
-        userInfo: [NSLocalizedDescriptionKey: "ネットワークインターフェース \(name) が見つかりません"])
+        userInfo: [NSLocalizedDescriptionKey: String(format: NSLocalizedString(
+          "ネットワークインターフェース %@ が見つかりません", comment: "Interface missing"), name)])
     }
     guard ipv4Address() != nil else {
       throw NSError(
         domain: "LinkInterface", code: 2,
-        userInfo: [NSLocalizedDescriptionKey: "ネットワークインターフェース \(name) に IPv4 アドレスがありません"])
+        userInfo: [NSLocalizedDescriptionKey: String(format: NSLocalizedString(
+          "ネットワークインターフェース %@ に IPv4 アドレスがありません", comment: "Interface has no IPv4 address"), name)])
     }
   }
 

@@ -112,7 +112,9 @@ public final class TileEncoder {
     maxFragmentBytes: Int = VideoFragment.maximumEncodedBytes
   ) throws -> [VideoFragment] {
     let fragmentLimit = min(maxFragmentBytes, VideoFragment.maximumEncodedBytes)
-    guard fragmentLimit > 15 else { throw RemoteError.invalidRecord }
+    guard fragmentLimit > 15, compression == .none || compression == .lz4 else {
+      throw RemoteError.invalidRecord
+    }
     let largestTileBytes = min(tileSize, width) * min(tileSize, height) * 4
     guard largestTileBytes + 24 <= fragmentLimit else { throw RemoteError.invalidRecord }
     if nowNanoseconds &- lastFullScan >= 1_000_000_000 {

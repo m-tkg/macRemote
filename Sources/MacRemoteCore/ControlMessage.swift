@@ -1,5 +1,15 @@
 import Foundation
 
+public struct NoticePayload: Equatable, Codable {
+  public let key: String
+  public let arguments: [String]
+
+  public init(key: String, arguments: [String] = []) {
+    self.key = key
+    self.arguments = arguments
+  }
+}
+
 /// Authenticated control packets exchanged over the control channel.
 public enum ControlMessage: Equatable {
 
@@ -39,11 +49,17 @@ public enum ControlMessage: Equatable {
   /// Reports the sender's capture-to-acknowledgement interval.
   case videoStatistics(fpsMilli: UInt32, medianNanoseconds: UInt64, p95Nanoseconds: UInt64)
   case displayRequest(DisplayRequest)
-  case notice(String)
+  case notice(NoticePayload)
   case displayList(DisplayList)
   case selectDisplay(DisplaySelection)
   case inputApplied(UInt64)
   case inputSequence(UInt64)
+  case setCompression(TileCompression, bitRateMbps: UInt32, maximumInFlight: UInt8)
+  case requestKeyframe
+
+  public static func notice(_ key: String, arguments: [String] = []) -> ControlMessage {
+    .notice(NoticePayload(key: key, arguments: arguments))
+  }
 
   /// Encodes a control packet as its type byte followed by its payload.
   public var encoded: Data {
@@ -85,11 +101,33 @@ public enum ControlMessage: Equatable {
     case .displayRequest(let request):
       data = Data([12])
       data.append(request.encoded)
-    case .notice(let message):
+    case .notice(let notice):
       data = Data([13])
-      var bytes = Array(message.utf8.prefix(1024))
-      while String(bytes: bytes, encoding: .utf8) == nil { bytes.removeLast() }
-      data.append(contentsOf: bytes)
+      data.append(0xFF)
+      var key = notice.key
+      var arguments = Array(notice.arguments.prefix(16))
+      func encodeBoundedNotice() -> Data? {
+        try? JSONEncoder().encode(NoticePayload(key: key, arguments: arguments))
+      }
+      var payload = encodeBoundedNotice() ?? Data()
+      while payload.count > 1024, !arguments.isEmpty {
+        var last = arguments.removeLast()
+        while payload.count > 1024, !last.isEmpty {
+          last = String(last.prefix(last.count / 2))
+          arguments.append(last)
+          payload = encodeBoundedNotice() ?? Data(repeating: 0, count: 1025)
+          arguments.removeLast()
+        }
+        if !last.isEmpty { arguments.append(last) }
+        payload = encodeBoundedNotice() ?? Data(repeating: 0, count: 1025)
+      }
+      if payload.count > 1024 {
+        repeat {
+          key = String(key.prefix(max(0, key.count / 2)))
+          payload = encodeBoundedNotice() ?? Data(repeating: 0, count: 1025)
+        } while payload.count > 1024 && !key.isEmpty
+      }
+      data.append(payload.prefix(1024))
     case .displayList(let list):
       data = Data([14])
       data.append(list.encoded)
@@ -102,6 +140,12 @@ public enum ControlMessage: Equatable {
     case .inputSequence(let sequence):
       data = Data([17])
       data.appendUInt64(sequence)
+    case .setCompression(let compression, let bitRateMbps, let maximumInFlight):
+      data = Data([18, compression.rawValue])
+      data.appendBE(bitRateMbps)
+      data.append(maximumInFlight)
+    case .requestKeyframe:
+      data = Data([19])
     }
     return data
   }
@@ -147,11 +191,17 @@ public enum ControlMessage: Equatable {
         p95Nanoseconds: readUInt64(bytes, at: 13))
     case 12:
       return .displayRequest(try DisplayRequest.decode(Data(bytes.dropFirst())))
-    case 13 where bytes.count <= 1025:
-      guard let message = String(bytes: bytes.dropFirst(), encoding: .utf8) else {
+    case 13 where bytes.count <= 1026:
+      if bytes.count >= 2, bytes[1] == 0xFF {
+        guard let notice = try? JSONDecoder().decode(NoticePayload.self, from: Data(bytes.dropFirst(2))),
+          notice.arguments.count <= 16 else { throw RemoteError.invalidRecord }
+        return .notice(notice)
+      }
+      guard bytes.count <= 1025,
+        let legacyMessage = String(bytes: bytes.dropFirst(), encoding: .utf8) else {
         throw RemoteError.invalidRecord
       }
-      return .notice(message)
+      return .notice(NoticePayload(key: legacyMessage))
     case 14:
       return .displayList(try DisplayList.decode(Data(bytes.dropFirst())))
     case 15:
@@ -160,6 +210,19 @@ public enum ControlMessage: Equatable {
       return .inputApplied(readUInt64(bytes, at: 1))
     case 17 where bytes.count == 9:
       return .inputSequence(readUInt64(bytes, at: 1))
+    case 18 where bytes.count == 7:
+      guard let compression = TileCompression(rawValue: bytes[1]),
+        compression != .automatic
+      else { throw RemoteError.invalidRecord }
+      let bitRateMbps = readUInt32(bytes, at: 2)
+      let maximumInFlight = bytes[6]
+      guard [0, 20, 50, 100].contains(bitRateMbps), (1...3).contains(maximumInFlight) else {
+        throw RemoteError.invalidRecord
+      }
+      return .setCompression(compression, bitRateMbps: bitRateMbps,
+                             maximumInFlight: maximumInFlight)
+    case 19 where bytes.count == 1:
+      return .requestKeyframe
     default:
       throw RemoteError.invalidRecord
     }

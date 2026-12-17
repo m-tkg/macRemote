@@ -4,6 +4,7 @@ import Darwin
 import SystemConfiguration
 import XCTest
 
+@testable import MacRemote
 @testable import MacRemoteCore
 
 class MemoryStoreTestCase: XCTestCase {
@@ -148,6 +149,7 @@ final class CoreTests: MemoryStoreTestCase {
     XCTAssertEqual(sync.poll(pasteboard: pasteboard, enabled: true), .tooLarge)
     XCTAssertTrue(MainInputShortcut.isLocalControlCommand(keyCode: 3))
     XCTAssertTrue(MainInputShortcut.isLocalControlCommand(keyCode: 34))
+    XCTAssertTrue(MainInputShortcut.isLocalControlCommand(keyCode: 43))
     XCTAssertFalse(MainInputShortcut.isLocalControlCommand(keyCode: 8))
     XCTAssertTrue(InputEvent.isInputModeKey(102))
     XCTAssertTrue(InputEvent.isInputModeKey(104))
@@ -164,6 +166,9 @@ final class CoreTests: MemoryStoreTestCase {
     XCTAssertFalse(
       MainInputShortcut.shouldForwardKey(
         keyCode: 34, isDown: false, controlDown: true, commandDown: true))
+    XCTAssertFalse(
+      MainInputShortcut.shouldForwardKey(
+        keyCode: 43, isDown: true, controlDown: true, commandDown: true))
   }
 
   func testInputModeKeySynthesisAfterModifierRelease() {
@@ -287,15 +292,48 @@ final class CoreTests: MemoryStoreTestCase {
     XCTAssertEqual(
       try ControlMessage.decode(ControlMessage.displayRequest(request).encoded),
       .displayRequest(request))
-    XCTAssertEqual(
-      try ControlMessage.decode(ControlMessage.notice("fallback理由").encoded),
-      .notice("fallback理由"))
+    let notice = NoticePayload(key: "表示構成の変更に失敗しました（%@）", arguments: ["fallback理由"])
+    XCTAssertEqual(try ControlMessage.decode(ControlMessage.notice(notice).encoded), .notice(notice))
     let longNotice = String(repeating: "é", count: 600)
     guard
       case .notice(let boundedNotice) = try ControlMessage.decode(
         ControlMessage.notice(longNotice).encoded)
     else { return XCTFail("notice did not decode") }
-    XCTAssertLessThanOrEqual(boundedNotice.utf8.count, 1024)
+    XCTAssertLessThanOrEqual(boundedNotice.key.utf8.count, 1024)
+    let longArgument = NoticePayload(key: "表示構成の変更に失敗しました（%@）",
+                                     arguments: [String(repeating: "理由", count: 5000)])
+    guard case .notice(let boundedArgument) = try ControlMessage.decode(
+      ControlMessage.notice(longArgument).encoded) else {
+      return XCTFail("bounded notice arguments did not decode")
+    }
+    XCTAssertEqual(boundedArgument.key, longArgument.key)
+    XCTAssertEqual(boundedArgument.arguments.count, 1)
+    XCTAssertLessThanOrEqual(ControlMessage.notice(longArgument).encoded.count, 1026)
+    XCTAssertEqual(try ControlMessage.decode(ControlMessage.notice(NoticePayload(key: "")).encoded),
+                   .notice(NoticePayload(key: "")))
+    let emptyArguments = NoticePayload(key: "no arguments")
+    XCTAssertEqual(try ControlMessage.decode(ControlMessage.notice(emptyArguments).encoded),
+                   .notice(emptyArguments))
+    let emptyStringArgument = NoticePayload(key: "empty argument", arguments: [""])
+    XCTAssertEqual(try ControlMessage.decode(ControlMessage.notice(emptyStringArgument).encoded),
+                   .notice(emptyStringArgument))
+    let oversizedKey = NoticePayload(key: String(repeating: "鍵", count: 800), arguments: ["x"])
+    guard case .notice(let boundedKey) = try ControlMessage.decode(
+      ControlMessage.notice(oversizedKey).encoded) else { return XCTFail("notice key did not decode") }
+    XCTAssertLessThanOrEqual(ControlMessage.notice(oversizedKey).encoded.count, 1026)
+    XCTAssertLessThan(boundedKey.key.utf8.count, oversizedKey.key.utf8.count)
+    let multipleLongArguments = NoticePayload(
+      key: "notice", arguments: [String(repeating: "a", count: 2_000),
+                                 String(repeating: "b", count: 2_000)])
+    guard case .notice(let boundedArguments) = try ControlMessage.decode(
+      ControlMessage.notice(multipleLongArguments).encoded)
+    else { return XCTFail("long notice arguments did not decode") }
+    XCTAssertLessThanOrEqual(ControlMessage.notice(multipleLongArguments).encoded.count, 1026)
+    XCTAssertEqual(boundedArguments.key, "notice")
+    guard case .notice(let limitedArguments) = try ControlMessage.decode(
+      ControlMessage.notice(NoticePayload(key: "notice", arguments: Array(repeating: "x", count: 17))).encoded)
+    else { return XCTFail("bounded notice argument count did not decode") }
+    XCTAssertEqual(limitedArguments.arguments.count, 16)
     XCTAssertThrowsError(try ControlMessage.decode(Data([13] + Array(repeating: 65, count: 1025))))
   }
 
@@ -359,19 +397,29 @@ final class CoreTests: MemoryStoreTestCase {
         socket: secondarySocket, cipher: RecordCipher(sendKey: key, receiveKey: key))
       let finished = expectation(description: "Secondary receives display selection")
       let selectedLock = NSLock()
-      var selectedBySecondary: DisplaySelection?
+      var selectedBySecondary: (DisplaySelection, InitialVideoSettings)?
+      var updatedBySecondary: InitialVideoSettings?
 
       DispatchQueue.global().async {
         do {
           try secondary.send(.control, ControlMessage.ping(1).encoded)
           try secondary.send(.control, ControlMessage.displayList(list).encoded)
-          let selection = try DisplayNegotiation.receiveSelection(over: secondary)
+          let setup = try DisplayNegotiation.receiveSetup(over: secondary)
           selectedLock.lock()
-          selectedBySecondary = selection
+          selectedBySecondary = (setup.selection, setup.videoSettings)
           selectedLock.unlock()
           try secondary.send(
             .control,
-            ControlMessage.streamStart(try StreamStart(width: 1920, height: 1080)).encoded)
+            ControlMessage.streamStart(try StreamStart(width: 1920, height: 1080, compression: setup.videoSettings.compression)).encoded)
+          let (updatedChannel, updatedPayload) = try secondary.receive()
+          guard updatedChannel == .control,
+            case .setCompression(let compression, let bitRate, let maximumInFlight) =
+              try ControlMessage.decode(updatedPayload)
+          else { throw RemoteError.invalidRecord }
+          selectedLock.lock()
+          updatedBySecondary = try InitialVideoSettings(compression: compression,
+            bitRateMbps: bitRate, maximumInFlight: maximumInFlight)
+          selectedLock.unlock()
           finished.fulfill()
         } catch { XCTFail("\(error)") }
       }
@@ -393,7 +441,8 @@ final class CoreTests: MemoryStoreTestCase {
         list: receivedList!, previous: previous,
         current: .physical(displayID: 2), isInitial: true)
       XCTAssertFalse(decision.releaseAllKeys)
-      try DisplayNegotiation.send(decision, over: main)
+      let negotiated = try InitialVideoSettings(compression: .hevc, bitRateMbps: 50, maximumInFlight: 2)
+      try DisplayNegotiation.send(decision, over: main, videoSettings: negotiated)
       var receivedStream: StreamStart?
       while receivedStream == nil {
         let (channel, payload) = try main.receive()
@@ -407,10 +456,15 @@ final class CoreTests: MemoryStoreTestCase {
           continue
         }
       }
-      XCTAssertEqual(receivedStream, try StreamStart(width: 1920, height: 1080))
+      XCTAssertEqual(receivedStream, try StreamStart(width: 1920, height: 1080, compression: .hevc))
+      let changedSettings = try InitialVideoSettings(compression: .lz4, bitRateMbps: 0, maximumInFlight: 1)
+      try main.send(.control, ControlMessage.setCompression(.lz4, bitRateMbps: 0,
+        maximumInFlight: 1).encoded)
       wait(for: [finished], timeout: 2)
       selectedLock.lock()
-      XCTAssertEqual(selectedBySecondary, expected)
+      XCTAssertEqual(selectedBySecondary?.0, expected)
+      XCTAssertEqual(selectedBySecondary?.1, negotiated)
+      XCTAssertEqual(updatedBySecondary, changedSettings)
       selectedLock.unlock()
       mainSocket.close()
       secondarySocket.close()
@@ -450,7 +504,7 @@ final class CoreTests: MemoryStoreTestCase {
       let secondary = RecordConnection(
         socket: secondarySocket, cipher: RecordCipher(sendKey: key, receiveKey: key))
       try main.send(channel, payload)
-      XCTAssertThrowsError(try DisplayNegotiation.receiveSelection(over: secondary)) {
+      XCTAssertThrowsError(try DisplayNegotiation.receiveSetup(over: secondary)) {
         XCTAssertEqual($0 as? RemoteError, expected)
       }
       mainSocket.close()
@@ -462,6 +516,8 @@ final class CoreTests: MemoryStoreTestCase {
       expected: .peerRequestedDisconnect)
     try assertSelectionWaitRejects(channel: .video, payload: Data([1]), expected: .invalidRecord)
     try assertSelectionWaitRejects(channel: .input, payload: Data([0]), expected: .invalidRecord)
+    try assertSelectionWaitRejects(channel: .control,
+      payload: ControlMessage.selectDisplay(.virtual).encoded, expected: .invalidRecord)
   }
 
   func testSecondaryDisplaySelectionWaitIgnoresAllKeysUpAndAnswersPing() throws {
@@ -475,21 +531,25 @@ final class CoreTests: MemoryStoreTestCase {
     let secondary = RecordConnection(
       socket: secondarySocket, cipher: RecordCipher(sendKey: key, receiveKey: key))
     let finished = expectation(description: "selection wait handles setup traffic")
-    var selected: DisplaySelection?
+    var selected: (DisplaySelection, InitialVideoSettings)?
     DispatchQueue.global().async {
       do {
-        selected = try DisplayNegotiation.receiveSelection(over: secondary)
+        let setup = try DisplayNegotiation.receiveSetup(over: secondary)
+        selected = (setup.selection, setup.videoSettings)
         finished.fulfill()
       } catch { XCTFail("\(error)") }
     }
     try main.send(.input, InputEvent.allKeysUp(timestamp: 1).encoded)
     try main.send(.control, ControlMessage.ping(7).encoded)
+    let settings = try InitialVideoSettings(compression: .lz4, bitRateMbps: 0, maximumInFlight: 1)
+    try main.send(.control, ControlMessage.setCompression(.lz4, bitRateMbps: 0, maximumInFlight: 1).encoded)
     try main.send(.control, ControlMessage.selectDisplay(.virtual).encoded)
     let (channel, payload) = try main.receive()
     XCTAssertEqual(channel, .control)
     XCTAssertEqual(try ControlMessage.decode(payload), .pong(7))
     wait(for: [finished], timeout: 2)
-    XCTAssertEqual(selected, .virtual)
+    XCTAssertEqual(selected?.0, .virtual)
+    XCTAssertEqual(selected?.1, settings)
     mainSocket.close()
     secondarySocket.close()
   }
@@ -652,6 +712,96 @@ final class CoreTests: MemoryStoreTestCase {
     XCTAssertEqual(try VideoFragment.decode(f.encoded), f)
     XCTAssertEqual(f.tileCount, 1)
     XCTAssertThrowsError(try VideoFragment.decode(Data(f.encoded.dropLast())))
+    let hevc = try StreamStart(width: 1920, height: 1080, compression: .hevc)
+    XCTAssertEqual(try StreamStart.decode(hevc.encoded), hevc)
+    XCTAssertThrowsError(try StreamStart(width: 1, height: 1, compression: .automatic))
+    let setCompression = ControlMessage.setCompression(.hevc, bitRateMbps: 50, maximumInFlight: 3)
+    XCTAssertEqual(try ControlMessage.decode(setCompression.encoded),
+                   .setCompression(.hevc, bitRateMbps: 50, maximumInFlight: 3))
+    XCTAssertThrowsError(try ControlMessage.decode(Data([18, 3])))
+    for invalid in [Data([18, 99, 0, 0, 0, 50, 3]),
+                    Data([18, TileCompression.automatic.rawValue, 0, 0, 0, 50, 3]),
+                    Data([18, TileCompression.hevc.rawValue, 0, 0, 0, 30, 3]),
+                    Data([18, TileCompression.hevc.rawValue, 0, 0, 0, 50, 0]),
+                    Data([18, TileCompression.hevc.rawValue, 0, 0, 0, 50, 4])] {
+      XCTAssertThrowsError(try ControlMessage.decode(invalid))
+    }
+    var unknownStreamMode = hevc.encoded
+    unknownStreamMode[unknownStreamMode.index(before: unknownStreamMode.endIndex)] = 99
+    XCTAssertThrowsError(try StreamStart.decode(unknownStreamMode))
+    let invalidTile = VideoFragment(frame: 1, index: 0, isLast: true,
+      captureTimeNanoseconds: 0,
+      tiles: [TileRecord(index: 0, compression: .hevc, bytes: Data([1]))])
+    XCTAssertThrowsError(try VideoFragment.decode(invalidTile.encoded))
+    XCTAssertEqual(try ControlMessage.decode(ControlMessage.requestKeyframe.encoded), .requestKeyframe)
+    let accessUnit = Data(repeating: 0x5a, count: HEVCVideoFragment.maximumPayloadBytes + 3)
+    let hevcFragments = try HEVCVideoFragment.fragments(
+      frame: 5, captureTimeNanoseconds: 99, isKeyframe: true, bytes: accessUnit)
+    XCTAssertEqual(hevcFragments.count, 2)
+    XCTAssertTrue(hevcFragments.allSatisfy { $0.encoded.count <= RecordCipher.maximumPayloadBytes })
+    let decodedPayloads = try hevcFragments.map { try HEVCVideoFragment.decode($0.encoded).bytes }
+    XCTAssertEqual(decodedPayloads.reduce(into: Data()) { $0.append($1) }, accessUnit)
+    let emptyFragment = HEVCVideoFragment(frame: 1, index: 0, isLast: true,
+      isKeyframe: false, captureTimeNanoseconds: 1, bytes: Data())
+    XCTAssertThrowsError(try HEVCVideoFragment.decode(emptyFragment.encoded))
+    var badLength = HEVCVideoFragment(frame: 1, index: 0, isLast: true,
+      isKeyframe: false, captureTimeNanoseconds: 1, bytes: Data([0xaa])).encoded
+    badLength[16] = 0; badLength[17] = 0; badLength[18] = 0; badLength[19] = 2
+    XCTAssertThrowsError(try HEVCVideoFragment.decode(badLength))
+    XCTAssertThrowsError(try HEVCVideoFragment.decode(
+      Data(repeating: 0, count: RecordCipher.maximumPayloadBytes + 1)))
+    let slicedStorage = Data([0, 1, 2] + hevcFragments[0].encoded + [3])
+    let sliceStart = slicedStorage.index(slicedStorage.startIndex, offsetBy: 3)
+    let sliceEnd = slicedStorage.index(before: slicedStorage.endIndex)
+    let sliced = slicedStorage[sliceStart..<sliceEnd]
+    XCTAssertEqual(try HEVCVideoFragment.decode(sliced), hevcFragments[0])
+  }
+
+  func testAutomaticCompressionPolicyFollowsConnectedInterfaceKind() {
+    XCTAssertEqual(VideoCompressionPolicy.resolve(.automatic, kind: .thunderboltBridge), .none)
+    XCTAssertEqual(VideoCompressionPolicy.resolve(.automatic, kind: .usb), .lz4)
+    XCTAssertEqual(VideoCompressionPolicy.resolve(.automatic, kind: .wifi), .hevc)
+    XCTAssertEqual(VideoCompressionPolicy.resolve(.automatic, kind: .wiredLAN), .hevc)
+    XCTAssertEqual(VideoCompressionPolicy.resolve(.automatic, kind: nil), .lz4)
+    XCTAssertEqual(VideoCompressionPolicy.resolve(.automatic, kind: .unavailable), .lz4)
+    XCTAssertEqual(VideoCompressionPolicy.resolve(.lz4, kind: .wifi), .lz4)
+  }
+
+  func testHEVCRecoveryRequestsKeyframeOnceDiscardsFramesAndResumes() {
+    var recovery = HEVCRecoveryState()
+    XCTAssertEqual(recovery.begin(frame: 10, isKeyframe: true), .decode)
+    recovery.didDecode(frame: 10)
+    XCTAssertEqual(recovery.begin(frame: 11, isKeyframe: false), .decode)
+    recovery.didDecode(frame: 11)
+    XCTAssertEqual(recovery.begin(frame: 13, isKeyframe: false), .discardAndRequestKeyframe)
+    XCTAssertTrue(recovery.awaitingKeyframe)
+    XCTAssertEqual(recovery.begin(frame: 12, isKeyframe: true), .reject,
+                   "old frames must be rejected while awaiting a keyframe")
+    XCTAssertFalse(recovery.markAwaitingKeyframe(), "only one keyframe request stays outstanding")
+    XCTAssertEqual(recovery.begin(frame: 13, isKeyframe: false), .reject)
+    XCTAssertEqual(recovery.begin(frame: 14, isKeyframe: true), .resetAndDecode)
+    recovery.didDecode(frame: 14)
+    XCTAssertEqual(recovery.begin(frame: 14, isKeyframe: true), .reject)
+    XCTAssertEqual(recovery.begin(frame: 15, isKeyframe: false), .decode)
+    recovery.markAwaitingKeyframe() // Simulate decoder failure on frame 15.
+    XCTAssertEqual(recovery.begin(frame: 17, isKeyframe: true), .resetAndDecode)
+    recovery.didDecode(frame: 17)
+    XCTAssertEqual(recovery.begin(frame: 18, isKeyframe: false), .decode)
+  }
+
+  func testFrameFlowCapacityCanBeCheckedBeforeEncoding() {
+    var flow = FrameFlowController<Int>(maximumInFlight: 1)
+    XCTAssertTrue(flow.hasCapacity)
+    XCTAssertEqual(flow.offer(1, number: 1, now: 1), 1)
+    XCTAssertFalse(flow.hasCapacity)
+    XCTAssertNil(flow.offer(2, number: 2, now: 2))
+    XCTAssertEqual(flow.pending?.frame, 2)
+    var encodeCount = 0
+    XCTAssertNil(flow.encodeIfCapacity { encodeCount += 1; return 99 })
+    XCTAssertEqual(encodeCount, 0, "a full ACK window must reject before encoding")
+    _ = flow.acknowledge(1)
+    XCTAssertFalse(flow.hasCapacity, "the retained frame is admitted into the reopened slot")
+    XCTAssertEqual(flow.inFlight.keys.sorted(), [2])
   }
 
   func testMalformedVideoFragmentTailsAreRejectedBeforeReadingHeader() throws {
@@ -662,6 +812,100 @@ final class CoreTests: MemoryStoreTestCase {
       XCTAssertThrowsError(
         try VideoFragment.decode(header + Data(repeating: 0, count: tailLength)))
     }
+  }
+
+  func testStringCatalogHasJapaneseAndEnglishForEveryKey() throws {
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+      .deletingLastPathComponent().deletingLastPathComponent()
+    let url = root.appendingPathComponent("Sources/MacRemote/Localizable.xcstrings")
+    let json = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as! [String: Any]
+    let strings = try XCTUnwrap(json["strings"] as? [String: Any])
+    let catalogKeys = Set(strings.keys)
+    XCTAssertFalse(strings.isEmpty)
+    for (key, value) in strings {
+      let rawLocalizations = try XCTUnwrap((value as? [String: Any])?["localizations"], key)
+      let localizations = try XCTUnwrap(rawLocalizations as? [String: Any], key)
+      for language in ["en", "ja"] {
+        let unit = try XCTUnwrap(localizations[language] as? [String: Any], "\(key) missing \(language)")
+        let stringUnit = try XCTUnwrap(unit["stringUnit"] as? [String: Any])
+        XCTAssertEqual(stringUnit["state"] as? String, "translated", "\(key) \(language)")
+        XCTAssertFalse((stringUnit["value"] as? String ?? "").isEmpty, "\(key) \(language)")
+      }
+    }
+    let noticeKey = "仮想ディスプレイを作成できないためメイン画面に切り替えます"
+    let noticeEntry = try XCTUnwrap(strings[noticeKey] as? [String: Any])
+    let noticeLocalizations = try XCTUnwrap(noticeEntry["localizations"] as? [String: Any])
+    let englishNotice = try XCTUnwrap(
+      ((noticeLocalizations["en"] as? [String: Any])?["stringUnit"] as? [String: Any])?["value"]
+        as? String)
+    let decodedNotice = try ControlMessage.decode(ControlMessage.notice(noticeKey).encoded)
+    guard case .notice(let receivedNotice) = decodedNotice else {
+      return XCTFail("notice key was not decoded")
+    }
+    let japanese = Locale(identifier: "ja")
+    let english = Locale(identifier: "en")
+    XCTAssertEqual(receivedNotice.key, noticeKey)
+    XCTAssertEqual(L10n.string(receivedNotice.key, locale: japanese), noticeKey)
+    XCTAssertEqual(L10n.string(receivedNotice.key, locale: english), englishNotice)
+    let formatKey = "表示構成の変更に失敗しました（%@）"
+    XCTAssertEqual(L10n.format(formatKey, arguments: ["fallback理由"], locale: japanese),
+                   "表示構成の変更に失敗しました（fallback理由）")
+    XCTAssertEqual(L10n.format(formatKey, arguments: ["fallback理由"], locale: english),
+                   "Could not change display configuration (fallback理由)")
+    for (key, args) in [("%n", []), ("Unknown %@ %@", ["only one"]),
+                        ("%s", [String(repeating: "x", count: 100_000)]),
+                        ("画面一覧の取得に失敗しました", ["unexpected argument"])] {
+      let safe = L10n.peerNotice(key, arguments: args, locale: english)
+      XCTAssertEqual(safe, L10n.string("接続相手から通知を受信しました", locale: english))
+    }
+    XCTAssertEqual(L10n.peerNotice("画面一覧の取得に失敗しました", arguments: [], locale: english),
+                   L10n.string("画面一覧の取得に失敗しました", locale: english))
+    let infoPlistURL = root.appendingPathComponent("Sources/MacRemote/InfoPlist.xcstrings")
+    let infoPlist = try JSONSerialization.jsonObject(with: Data(contentsOf: infoPlistURL)) as! [String: Any]
+    let infoStrings = try XCTUnwrap(infoPlist["strings"] as? [String: Any])
+    XCTAssertEqual(Set(infoStrings.keys), ["NSScreenCaptureUsageDescription", "NSLocalNetworkUsageDescription"])
+    for catalog in [strings, infoStrings] {
+      for (key, entry) in catalog {
+        let localizations = try XCTUnwrap((entry as? [String: Any])?["localizations"] as? [String: Any])
+        let values = try ["en", "ja"].map { language -> String in
+          let unit = try XCTUnwrap(localizations[language] as? [String: Any], "\(key) missing \(language)")
+          return try XCTUnwrap((unit["stringUnit"] as? [String: Any])?["value"] as? String)
+        }
+        XCTAssertEqual(formatSpecifiers(values[0]), formatSpecifiers(values[1]), "\(key) format mismatch")
+      }
+    }
+    let localizedSourceRoot = root.appendingPathComponent("Sources/MacRemote")
+    let sourceFiles = (FileManager.default.enumerator(
+      at: localizedSourceRoot, includingPropertiesForKeys: nil)?.allObjects as? [URL] ?? [])
+      .filter { ["swift", "m", "mm"].contains($0.pathExtension) }
+      + [root.appendingPathComponent("Sources/MacRemoteCore/NetworkInterfaceSelection.swift"),
+         root.appendingPathComponent("Sources/MacRemoteCore/LinkInterface.swift")]
+    let literalPattern = try NSRegularExpression(pattern:
+      #"(?s)\b(?:Text|Button|Label|Section|Picker|Toggle|LabeledContent|Menu|ContentUnavailableView|Window|NSLocalizedString)\s*\(\s*"((?:\\.|[^"\\])*)"|\b(?:status|importantNotice|explorationMessage)\s*=\s*"((?:\\.|[^"\\])*)"|\b(?:publishStatus|setStatus)\s*\(\s*"((?:\\.|[^"\\])*)"|ControlMessage\.notice\s*\(\s*"((?:\\.|[^"\\])*)"|L10n\.(?:string|format)\s*\(\s*"((?:\\.|[^"\\])*)"#)
+    for sourceURL in sourceFiles {
+      let source = sourceURL.path.replacingOccurrences(of: root.path + "/", with: "")
+      let contents = try String(contentsOf: sourceURL, encoding: .utf8)
+      let range = NSRange(contents.startIndex..<contents.endIndex, in: contents)
+      for match in literalPattern.matches(in: contents, range: range) {
+        let capture = (1..<match.numberOfRanges).first(where: { match.range(at: $0).location != NSNotFound })
+        guard let capture, let literalRange = Range(match.range(at: capture), in: contents) else { continue }
+        let literal = String(contents[literalRange])
+        let hasJapanese = literal.unicodeScalars.contains { scalar in
+          (0x3040...0x309F).contains(scalar.value)
+            || (0x30A0...0x30FF).contains(scalar.value)
+            || (0x4E00...0x9FFF).contains(scalar.value)
+        }
+        guard hasJapanese else { continue }
+        XCTAssertTrue(catalogKeys.contains(literal), "Missing localization key: \(literal) in \(source)")
+      }
+    }
+  }
+
+  private func formatSpecifiers(_ string: String) -> [String] {
+    let regex = try! NSRegularExpression(pattern: #"%(?:[0-9]+\$)?[-+#0 ]*[0-9]*(?:\.[0-9]+)?(?:hh|h|ll|l|z|t|j)?[@diuoxXfFeEgGaAcCsSp]"#)
+    let range = NSRange(string.startIndex..<string.endIndex, in: string)
+    return regex.matches(in: string, range: range).compactMap { Range($0.range, in: string) }
+      .map { String(string[$0]) }
   }
 
   func testVideoFragmentRejectsRecordPayloadOverCipherLimit() throws {
@@ -1398,7 +1642,7 @@ final class CoreTests: MemoryStoreTestCase {
         name: name, ipv4Addresses: [address], isUp: up, isLoopback: loopback,
         isWired: wired, isWireless: wireless, hasDefaultRoute: defaultRoute)
     }
-    let bridge = candidate("bridge0", "192.0.2.1", wired: false, defaultRoute: true)
+    let bridge = candidate("bridge0", "192.0.2.21", wired: false, defaultRoute: true)
     let candidates = [
       candidate("en0", "169.254.3.1", wired: true, wireless: true),
       candidate("en7", "169.254.3.2", defaultRoute: true),
@@ -1496,7 +1740,7 @@ final class CoreTests: MemoryStoreTestCase {
   func testInterfacePickerOptionsClassifyPhysicalInterfacesAndRetainMissingSelection() {
     let candidates = [
       NetworkInterfaceCandidate(
-        name: "en0", ipv4Addresses: ["192.0.2.45"], isUp: true, isWired: true,
+        name: "en0", ipv4Addresses: ["198.51.100.45"], isUp: true, isWired: true,
         isWireless: true, kind: .wifi),
       NetworkInterfaceCandidate(
         name: "bridge0", ipv4Addresses: ["169.254.1.2"], isUp: true, isWired: true,
@@ -1523,12 +1767,12 @@ final class CoreTests: MemoryStoreTestCase {
     let options = NetworkInterfaceSelection.options(from: candidates, savedName: "en99")
     XCTAssertEqual(options.map(\.name), ["bridge0", "en0", "en8", "en9", "en99"])
     XCTAssertEqual(options.first(where: { $0.name == "en0" })?.title,
-                   "en0 — Wi-Fi (192.0.2.45)")
+                   "en0 — Wi-Fi (198.51.100.45)")
     XCTAssertEqual(options.first(where: { $0.name == "bridge0" })?.title,
                    "bridge0 — Thunderbolt Bridge (169.254.1.2)")
     XCTAssertEqual(options.first(where: { $0.name == "en8" })?.title,
-                   "en8 — USB 接続 (169.254.1.8)")
-    XCTAssertEqual(options.last?.title, "en99（見つかりません）")
+                   "en8 — USB connection (169.254.1.8)")
+    XCTAssertEqual(options.last?.title, "en99 (Unavailable)")
     XCTAssertEqual(
       NetworkInterfaceSelection.options(from: candidates, savedName: "AUTO")
         .filter { $0.name.lowercased() == "auto" }.count, 0)
@@ -1662,7 +1906,7 @@ final class CoreTests: MemoryStoreTestCase {
   func testLinkInterfaceReportsMissingInterfaceName() {
     XCTAssertThrowsError(try LinkInterface(name: "mrprobe-nosuch0-test").validate()) { error in
       XCTAssertTrue(error.localizedDescription.contains("mrprobe-nosuch0-test"))
-      XCTAssertTrue(error.localizedDescription.contains("見つかりません"))
+      XCTAssertTrue(error.localizedDescription.contains("was not found"))
     }
   }
 

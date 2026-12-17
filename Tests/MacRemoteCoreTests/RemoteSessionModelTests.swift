@@ -4,6 +4,7 @@ import CoreGraphics
 import Darwin
 import Foundation
 import IOSurface
+import VideoToolbox
 import MacRemoteVirtualDisplay
 import XCTest
 
@@ -76,6 +77,125 @@ private final class StubBeaconListener: SessionBeaconListener {
 }
 
 final class RemoteSessionModelTests: MemoryStoreTestCase {
+  func testReceiveMainHEVCGapSendsARequestKeyframeControlRecord() throws {
+    var descriptors = [Int32](repeating: -1, count: 2)
+    XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &descriptors), 0)
+    let key = Data(repeating: 0x4d, count: 32)
+    let mainSocket = SocketTransport(fd: descriptors[0], interface: LinkInterface())
+    let secondarySocket = SocketTransport(fd: descriptors[1], interface: LinkInterface())
+    defer { mainSocket.close(); secondarySocket.close() }
+    let main = RecordConnection(socket: mainSocket,
+      cipher: RecordCipher(sendKey: key, receiveKey: key))
+    let secondary = RecordConnection(socket: secondarySocket,
+      cipher: RecordCipher(sendKey: key, receiveKey: key))
+    let model = RemoteSessionModel(allowsTestSessions: true)
+
+    var recovery = HEVCRecoveryState()
+    XCTAssertEqual(recovery.begin(frame: 40, isKeyframe: true), .decode)
+    recovery.didDecode(frame: 40)
+    let action = model.beginMainHEVCFrame(recovery: &recovery, frame: 42, isKeyframe: false) {
+      try? main.send(.control, ControlMessage.requestKeyframe.encoded)
+    }
+    XCTAssertEqual(action, .discardAndRequestKeyframe)
+    let (channel, payload) = try secondary.receive()
+    XCTAssertEqual(channel, .control)
+    XCTAssertEqual(try ControlMessage.decode(payload), .requestKeyframe)
+  }
+
+  func testVideoToolboxHEVCRoundTripKeepsDimensionsAndPSNR() throws {
+    guard VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC) else {
+      throw XCTSkip("This Mac does not report hardware HEVC decode support")
+    }
+    let width = 640
+    let height = 360
+    let attributes: [String: Any] = [kCVPixelBufferIOSurfacePropertiesKey as String: [:]]
+    var source: CVPixelBuffer?
+    XCTAssertEqual(CVPixelBufferCreate(
+      kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA,
+      attributes as CFDictionary, &source), kCVReturnSuccess)
+    let input = try XCTUnwrap(source)
+    XCTAssertEqual(CVPixelBufferLockBaseAddress(input, []), kCVReturnSuccess)
+    let inputBytes = try XCTUnwrap(CVPixelBufferGetBaseAddress(input))
+      .assumingMemoryBound(to: UInt8.self)
+    let inputStride = CVPixelBufferGetBytesPerRow(input)
+    for y in 0..<height {
+      for x in 0..<width {
+        let offset = y * inputStride + x * 4
+        let level = UInt8(((x / 3 + y / 3) * 4) & 0xff)
+        inputBytes[offset] = level
+        inputBytes[offset + 1] = level
+        inputBytes[offset + 2] = level
+        inputBytes[offset + 3] = 255
+      }
+    }
+    CVPixelBufferUnlockBaseAddress(input, [])
+    CVBufferSetAttachment(input, kCVImageBufferColorPrimariesKey,
+      kCVImageBufferColorPrimaries_P3_D65, .shouldPropagate)
+    CVBufferSetAttachment(input, kCVImageBufferTransferFunctionKey,
+      kCVImageBufferTransferFunction_sRGB, .shouldPropagate)
+
+    let encoder = try HEVCEncoder(width: width, height: height)
+    var encodedFrames: [(Data, Bool)] = []
+    for frame in 0..<3 {
+      encodedFrames.append(try encoder.encode(input,
+        captureTimeNanoseconds: UInt64(frame + 1) * 16_666_667, forceKeyframe: frame != 1))
+    }
+    XCTAssertEqual(encodedFrames.map { $0.1 }, [true, false, true], "forced keyframe must be delivered")
+    let decoder = HEVCDecoder(width: width, height: height)
+    let decodedFrames = try encodedFrames.map { try decoder.decode($0.0, isKeyframe: $0.1) }
+    var videoRangeBuffer: CVPixelBuffer?
+    XCTAssertEqual(CVPixelBufferCreate(kCFAllocatorDefault, width, height,
+      kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, attributes as CFDictionary,
+      &videoRangeBuffer), kCVReturnSuccess)
+    let videoRangeInput = try XCTUnwrap(videoRangeBuffer)
+    XCTAssertEqual(CVPixelBufferLockBaseAddress(videoRangeInput, []), kCVReturnSuccess)
+    let yPlane = try XCTUnwrap(CVPixelBufferGetBaseAddressOfPlane(videoRangeInput, 0))
+      .assumingMemoryBound(to: UInt8.self)
+    let yStride = CVPixelBufferGetBytesPerRowOfPlane(videoRangeInput, 0)
+    for y in 0..<height { memset(yPlane.advanced(by: y * yStride), 120, width) }
+    let uvPlane = try XCTUnwrap(CVPixelBufferGetBaseAddressOfPlane(videoRangeInput, 1))
+      .assumingMemoryBound(to: UInt8.self)
+    let uvStride = CVPixelBufferGetBytesPerRowOfPlane(videoRangeInput, 1)
+    for y in 0..<(height / 2) { memset(uvPlane.advanced(by: y * uvStride), 128, width) }
+    CVPixelBufferUnlockBaseAddress(videoRangeInput, [])
+    CVBufferSetAttachment(videoRangeInput, kCVImageBufferColorPrimariesKey,
+      kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
+    CVBufferSetAttachment(videoRangeInput, kCVImageBufferTransferFunctionKey,
+      kCVImageBufferTransferFunction_ITU_R_709_2, .shouldPropagate)
+    let encodedVideoRange = try encoder.encode(videoRangeInput,
+      captureTimeNanoseconds: 66_666_668, forceKeyframe: true)
+    let decodedVideoRange = try decoder.decode(encodedVideoRange.0, isKeyframe: encodedVideoRange.1)
+    XCTAssertEqual(CVPixelBufferGetPixelFormatType(decodedVideoRange.pixelBuffer),
+      kCVPixelFormatType_32BGRA)
+    let surface = try XCTUnwrap(decodedFrames.last?.surface)
+    XCTAssertEqual(IOSurfaceGetWidth(surface), width)
+    XCTAssertEqual(IOSurfaceGetHeight(surface), height)
+    XCTAssertEqual(IOSurfaceLock(surface, .readOnly, nil), kIOReturnSuccess)
+    XCTAssertEqual(CVPixelBufferLockBaseAddress(input, .readOnly), kCVReturnSuccess)
+    defer { CVPixelBufferUnlockBaseAddress(input, .readOnly) }
+    defer { IOSurfaceUnlock(surface, .readOnly, nil) }
+    let outputBytes = IOSurfaceGetBaseAddress(surface).assumingMemoryBound(to: UInt8.self)
+    let outputStride = IOSurfaceGetBytesPerRow(surface)
+    var squaredError = 0.0
+    var samples = 0
+    for y in 0..<height {
+      for x in 0..<width {
+        let a = y * inputStride + x * 4
+        let b = y * outputStride + x * 4
+        for channel in 0..<3 {
+          let difference = Double(inputBytes[a + channel]) - Double(outputBytes[b + channel])
+          squaredError += difference * difference
+          samples += 1
+        }
+      }
+    }
+    let mse = squaredError / Double(samples)
+    let psnr = mse == 0 ? 100 : 10 * log10(255 * 255 / mse)
+    XCTAssertGreaterThan(psnr, 30, "PSNR \(psnr) dB")
+    encoder.invalidate()
+    decoder.invalidate()
+  }
+
   func testSecondaryOnlySelectsConnectedInterfaceAfterExploration() {
     XCTAssertNil(RemoteSessionModel.interfaceSelectionAfterSecondaryConnection(
       wasExploring: false, interfaceName: "en8"))
@@ -116,7 +236,7 @@ final class RemoteSessionModelTests: MemoryStoreTestCase {
     let subscription = model.$explorationMessage
       .compactMap { $0 }
       .sink { value in
-        if value == "相手が見つかりませんでした。両方の Mac で『探索』を押してください" {
+        if value == L10n.string("相手が見つかりませんでした。両方の Mac で『探索』を押してください") {
           message.fulfill()
         }
       }
@@ -175,7 +295,7 @@ final class RemoteSessionModelTests: MemoryStoreTestCase {
     XCTAssertFalse(model.connected)
     XCTAssertFalse(model.connecting)
     XCTAssertFalse(model.displayTransitioning)
-    XCTAssertEqual(model.status, "切断されました")
+    XCTAssertEqual(model.status, L10n.string("切断されました"))
 
     let connecting = expectation(description: "manual connection starts")
     let connectionSubscription = model.$connecting
@@ -193,7 +313,7 @@ final class RemoteSessionModelTests: MemoryStoreTestCase {
   func testSecondaryExplorationUsesEveryInterfaceThenReturnsToConfiguredInterface() throws {
     let candidates = [
       NetworkInterfaceCandidate(
-        name: "en0", ipv4Addresses: ["192.0.2.45"], isUp: true, isWired: true,
+        name: "en0", ipv4Addresses: ["198.51.100.45"], isUp: true, isWired: true,
         isWireless: true, kind: .wifi),
       NetworkInterfaceCandidate(
         name: "en8", ipv4Addresses: ["169.254.1.8"], isUp: true, isWired: true,
@@ -220,7 +340,7 @@ final class RemoteSessionModelTests: MemoryStoreTestCase {
     let tcpPort = try unusedPort(type: SOCK_STREAM)
     let candidates = [
       NetworkInterfaceCandidate(
-        name: "en0", ipv4Addresses: ["192.0.2.45"], isUp: true, isWired: true,
+        name: "en0", ipv4Addresses: ["198.51.100.45"], isUp: true, isWired: true,
         isWireless: true, kind: .wifi),
       NetworkInterfaceCandidate(
         name: "en8", ipv4Addresses: ["169.254.1.8"], isUp: true, isWired: true,
@@ -353,7 +473,7 @@ final class RemoteSessionModelTests: MemoryStoreTestCase {
         name: "bridge0", ipv4Addresses: ["169.254.1.1"], isUp: true,
         isWired: true, kind: .thunderboltBridge),
       NetworkInterfaceCandidate(
-        name: "en0", ipv4Addresses: ["192.0.2.45"], isUp: true,
+        name: "en0", ipv4Addresses: ["198.51.100.45"], isUp: true,
         isWired: true, isWireless: true, kind: .wifi),
     ]
     let listener = StubBeaconListener()
@@ -386,7 +506,7 @@ final class RemoteSessionModelTests: MemoryStoreTestCase {
     let beacon = Beacon(
       role: "secondary", name: "Secondary", key: Data(repeating: 5, count: 32), ready: true)
     listener.offer(beacon, address: "169.254.1.2", interfaceName: "bridge0")
-    listener.offer(beacon, address: "192.0.2.46", interfaceName: "en0")
+    listener.offer(beacon, address: "198.51.100.46", interfaceName: "en0")
     wait(for: [bothPeersVisible], timeout: 5)
 
     let selected = expectation(description: "preferred interface chosen after settle")
@@ -515,7 +635,7 @@ final class RemoteSessionModelTests: MemoryStoreTestCase {
     let identityService = "com.mtkg.macRemote.test.version.identity.\(UUID().uuidString)"
     let peerService = "com.mtkg.macRemote.test.version.peer.\(UUID().uuidString)"
     let candidate = NetworkInterfaceCandidate(
-      name: "en0", ipv4Addresses: ["192.0.2.45"], isUp: true,
+      name: "en0", ipv4Addresses: ["198.51.100.45"], isUp: true,
       isWired: true, isWireless: true, kind: .wifi)
     let beaconListener = StubBeaconListener()
     let model = RemoteSessionModel(
@@ -548,7 +668,7 @@ final class RemoteSessionModelTests: MemoryStoreTestCase {
     let beacon = Beacon(
       proto: protocolVersion + 1, role: "secondary", name: "Old Secondary",
       key: peerKey, ready: true)
-    beaconListener.offer(beacon, address: "192.0.2.99", interfaceName: "en0")
+    beaconListener.offer(beacon, address: "198.51.100.99", interfaceName: "en0")
     wait(for: [peerListed], timeout: 5)
     let mismatchedPeer = try XCTUnwrap(model.peers.first(where: { $0.key == peerKey }))
     XCTAssertFalse(mismatchedPeer.versionMatches)
@@ -602,7 +722,7 @@ final class RemoteSessionModelTests: MemoryStoreTestCase {
     let identityService = "com.mtkg.macRemote.test.explore-no-cable.identity.\(UUID().uuidString)"
     let peerService = "com.mtkg.macRemote.test.explore-no-cable.peer.\(UUID().uuidString)"
     let candidate = NetworkInterfaceCandidate(
-      name: "en0", ipv4Addresses: ["192.0.2.45"], isUp: true,
+      name: "en0", ipv4Addresses: ["198.51.100.45"], isUp: true,
       isWired: true, isWireless: true, kind: .wifi)
     let closed = expectation(description: "Wi-Fi listener closed when auto has no cable")
     let created = expectation(description: "Wi-Fi exploration listener opened")
@@ -679,7 +799,7 @@ final class RemoteSessionModelTests: MemoryStoreTestCase {
       identityStore: IdentityStoreProvider.current, allowsTestSessions: true)
     model.requestInputPostingPermission()
     XCTAssertTrue(model.inputPostingPermissionGranted)
-    XCTAssertEqual(model.status, "キーとマウスの操作を許可済み")
+    XCTAssertEqual(model.status, L10n.string("キーとマウスの操作を許可済み"))
     model.stop()
   }
 
@@ -904,15 +1024,18 @@ final class RemoteSessionModelTests: MemoryStoreTestCase {
     defer { defaults.removePersistentDomain(forName: suite) }
     defaults.set(-1, forKey: "compression")
     defaults.set(400, forKey: "maximumInFlight")
+    defaults.set(47, forKey: "hevcBitrateMbps")
     let settings = AppSettings(defaults: defaults)
-    XCTAssertEqual(settings.compression, .none)
+    XCTAssertEqual(settings.compression, .automatic)
     XCTAssertEqual(settings.maximumInFlight, 3)
+    XCTAssertEqual(settings.snapshot.hevcBitrateMbps, 0)
+    XCTAssertFalse(settings.showStatisticsOverlay)
     XCTAssertTrue(settings.clipboardSharingEnabled)
     XCTAssertEqual(settings.interfaceName, NetworkInterfaceSelection.automaticName)
     settings.clipboardSharingEnabled = false
     XCTAssertFalse(AppSettings(defaults: defaults).clipboardSharingEnabled)
     defaults.set(256, forKey: "compression")
-    XCTAssertEqual(AppSettings(defaults: defaults).compression, .none)
+    XCTAssertEqual(AppSettings(defaults: defaults).compression, .automatic)
     defaults.set("bridge0", forKey: "interfaceName")
     XCTAssertEqual(AppSettings(defaults: defaults).interfaceName, "bridge0")
     XCTAssertEqual(defaults.string(forKey: "interfaceName"), "bridge0")
@@ -929,6 +1052,54 @@ final class RemoteSessionModelTests: MemoryStoreTestCase {
     XCTAssertTrue(defaults.bool(forKey: "didMigrateBridge0ToAuto"))
     defaults.set("bridge0", forKey: "interfaceName")
     XCTAssertEqual(AppSettings(defaults: defaults).interfaceName, "bridge0")
+  }
+
+  func testUpdateCompressionDoesNotChangeSecondarySettings() {
+    let model = RemoteSessionModel(
+      screenPermissionCheck: { false }, inputPostingPermissionCheck: { false },
+      interfaceResolver: { _ in [] }, interfaceCandidateResolver: { [] },
+      allowsTestSessions: true)
+    model.start(settings: SessionSettings(role: .secondary, interfaceName: "auto",
+      compression: .none, maximumInFlight: 1, clipboardSharingEnabled: false,
+      hevcBitrateMbps: 20))
+    model.updateCompression(.hevc, bitRateMbps: 100, maximumInFlight: 3)
+    let applied = expectation(description: "main queue processes the role guard")
+    DispatchQueue.main.async { applied.fulfill() }
+    wait(for: [applied], timeout: 2)
+    XCTAssertEqual(model.settings.role, .secondary)
+    XCTAssertEqual(model.settings.compression, .none)
+    XCTAssertEqual(model.settings.hevcBitrateMbps, 20)
+    XCTAssertEqual(model.settings.maximumInFlight, 1)
+    model.stop()
+  }
+
+  func testAppSettingsBindingsUsePublishedValuesImmediately() {
+    let suite = "com.mtkg.macRemote.tests.settings-binding.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let appSettings = AppSettings(defaults: defaults)
+    let model = RemoteSessionModel(
+      screenPermissionCheck: { false }, inputPostingPermissionCheck: { false },
+      interfaceResolver: { _ in [] }, interfaceCandidateResolver: { [] })
+    model.start(settings: appSettings.snapshot)
+    let subscriptions = appSettings.bind(to: model, refreshInterfaceOptions: false)
+    let changesApplied = expectation(description: "published setting values apply synchronously")
+    DispatchQueue.main.async {
+      appSettings.role = .secondary
+      XCTAssertEqual(model.settings.role, .secondary)
+      appSettings.role = .main
+      XCTAssertEqual(model.settings.role, .main)
+      appSettings.compression = .hevc
+      XCTAssertEqual(model.settings.compression, .hevc)
+      appSettings.hevcBitrateMbps = 100
+      XCTAssertEqual(model.settings.hevcBitrateMbps, 100)
+      appSettings.maximumInFlight = 1
+      XCTAssertEqual(model.settings.maximumInFlight, 1)
+      model.stop()
+      changesApplied.fulfill()
+    }
+    wait(for: [changesApplied], timeout: 3)
+    withExtendedLifetime(subscriptions) {}
   }
 
   func testDisplaySurfacesUseAlignedP3Buffers() throws {

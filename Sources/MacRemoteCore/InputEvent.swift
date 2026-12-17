@@ -2,9 +2,9 @@ import Foundation
 
 /// Main-only shortcuts handled by the macRemote window.
 public enum MainInputShortcut {
-  /// macOS virtual key codes for F and I.
+  /// macOS virtual key codes for comma, F, and I.
   public static func isLocalControlCommand(keyCode: UInt16) -> Bool {
-    keyCode == 3 || keyCode == 34
+    keyCode == 43 || keyCode == 3 || keyCode == 34
   }
 
   /// Returns whether a key event should be forwarded to the connected peer.

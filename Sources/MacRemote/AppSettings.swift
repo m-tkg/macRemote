@@ -22,6 +22,7 @@ struct SessionSettings: Equatable {
   var compression: TileCompression
   var maximumInFlight: Int
   var clipboardSharingEnabled: Bool
+  var hevcBitrateMbps: Int = 0
 }
 
 final class AppSettings: ObservableObject {
@@ -43,8 +44,16 @@ final class AppSettings: ObservableObject {
     didSet { defaults.set(maximumInFlight, forKey: "maximumInFlight") }
   }
 
+  @Published var hevcBitrateMbps: Int {
+    didSet { defaults.set(hevcBitrateMbps, forKey: "hevcBitrateMbps") }
+  }
+
   @Published var clipboardSharingEnabled: Bool {
     didSet { defaults.set(clipboardSharingEnabled, forKey: "clipboardSharingEnabled") }
+  }
+
+  @Published var showStatisticsOverlay: Bool {
+    didSet { defaults.set(showStatisticsOverlay, forKey: "showStatisticsOverlay") }
   }
 
   var snapshot: SessionSettings {
@@ -53,7 +62,44 @@ final class AppSettings: ObservableObject {
       interfaceName: normalizedInterfaceName,
       compression: compression,
       maximumInFlight: min(3, max(1, maximumInFlight)),
-      clipboardSharingEnabled: clipboardSharingEnabled)
+      clipboardSharingEnabled: clipboardSharingEnabled,
+      hevcBitrateMbps: [0, 20, 50, 100].contains(hevcBitrateMbps) ? hevcBitrateMbps : 0)
+  }
+
+  func bind(to model: RemoteSessionModel, refreshInterfaceOptions: Bool) -> Set<AnyCancellable> {
+    var subscriptions = Set<AnyCancellable>()
+    subscriptions.insert($role.dropFirst().sink { [weak self, weak model] role in
+      guard let self, let model else { return }
+      var updated = self.snapshot
+      updated.role = role
+      model.restart(settings: updated)
+    })
+    subscriptions.insert($compression.dropFirst().sink { [weak self, weak model] compression in
+      guard let self, let model else { return }
+      model.updateCompression(compression, bitRateMbps: self.hevcBitrateMbps,
+                              maximumInFlight: self.maximumInFlight)
+    })
+    subscriptions.insert($hevcBitrateMbps.dropFirst().sink { [weak self, weak model] bitRateMbps in
+      guard let self, let model else { return }
+      model.updateCompression(self.compression, bitRateMbps: bitRateMbps,
+                              maximumInFlight: self.maximumInFlight)
+    })
+    subscriptions.insert($maximumInFlight.dropFirst().sink { [weak self, weak model] maximumInFlight in
+      guard let self, let model else { return }
+      model.updateCompression(self.compression, bitRateMbps: self.hevcBitrateMbps,
+                              maximumInFlight: maximumInFlight)
+    })
+    subscriptions.insert($clipboardSharingEnabled.dropFirst().sink { [weak model] enabled in
+      model?.setClipboardSharingEnabled(enabled)
+    })
+    subscriptions.insert($showStatisticsOverlay.dropFirst().sink { [weak model] visible in
+      model?.overlayVisible = visible
+    })
+    if refreshInterfaceOptions {
+      subscriptions.insert(Timer.publish(every: 3, on: .main, in: .common).autoconnect()
+        .sink { [weak model] _ in model?.refreshInterfaceOptions() })
+    }
+    return subscriptions
   }
 
   init(defaults: UserDefaults = .standard) {
@@ -69,12 +115,16 @@ final class AppSettings: ObservableObject {
     } else {
       interfaceName = savedInterfaceName ?? "auto"
     }
-    let rawCompression = defaults.integer(forKey: "compression")
-    let compressionValue = UInt8(exactly: rawCompression) ?? TileCompression.none.rawValue
-    compression = TileCompression(rawValue: compressionValue) ?? .none
+    let rawCompression = defaults.object(forKey: "compression") as? Int
+      ?? Int(TileCompression.automatic.rawValue)
+    let compressionValue = UInt8(exactly: rawCompression) ?? TileCompression.automatic.rawValue
+    compression = TileCompression(rawValue: compressionValue) ?? .automatic
     let savedMaximum = defaults.object(forKey: "maximumInFlight") as? Int ?? 3
     maximumInFlight = min(3, max(1, savedMaximum))
+    let savedBitrate = defaults.object(forKey: "hevcBitrateMbps") as? Int ?? 0
+    hevcBitrateMbps = [0, 20, 50, 100].contains(savedBitrate) ? savedBitrate : 0
     clipboardSharingEnabled = defaults.object(forKey: "clipboardSharingEnabled") as? Bool ?? true
+    showStatisticsOverlay = defaults.object(forKey: "showStatisticsOverlay") as? Bool ?? false
   }
 
   private var normalizedInterfaceName: String {

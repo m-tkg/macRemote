@@ -124,6 +124,7 @@ struct MacRemoteApp: App {
   @Environment(\.openWindow) private var openWindow
   @StateObject private var settings: AppSettings
   @StateObject private var model: RemoteSessionModel
+  private var settingsCancellables: Set<AnyCancellable>
   @State private var didStart = false
   private var terminationObserver: NSObjectProtocol?
   private var signalSources: [DispatchSourceSignal] = []
@@ -149,9 +150,11 @@ struct MacRemoteApp: App {
       isTestHost
       ? UserDefaults(suiteName: "com.mtkg.macRemote.tests.\(UUID().uuidString)") ?? .standard
       : .standard
-    _settings = StateObject(wrappedValue: AppSettings(defaults: defaults))
+    let settings = AppSettings(defaults: defaults)
+    _settings = StateObject(wrappedValue: settings)
     let model = RemoteSessionModel()
     _model = StateObject(wrappedValue: model)
+    settingsCancellables = settings.bind(to: model, refreshInterfaceOptions: !isTestHost)
     terminationObserver = NotificationCenter.default.addObserver(
       forName: NSApplication.willTerminateNotification, object: nil, queue: nil
     ) { _ in model.stop() }
@@ -179,15 +182,6 @@ struct MacRemoteApp: App {
           appDelegate.installMainWindowOpener { openWindow(id: "main") }
           startModelIfNeeded()
         }
-        .onChange(of: settings.role) { _, _ in
-          model.restart(settings: settings.snapshot)
-        }
-        .onChange(of: settings.compression) { _, _ in
-          model.restart(settings: settings.snapshot)
-        }
-        .onChange(of: settings.maximumInFlight) { _, _ in
-          model.restart(settings: settings.snapshot)
-        }
         .sheet(isPresented: model.approvalPresented) {
           if let sas = model.approvalSAS {
             PairingApprovalView(sas: sas) { approved in
@@ -196,16 +190,24 @@ struct MacRemoteApp: App {
           }
         }
     }
-    .commands {
-      CommandGroup(replacing: .newItem) {}
+    Window("設定", id: "settings") {
+      SettingsPanel(settings: settings, model: model)
+        .frame(minWidth: 780)
     }
+    .windowResizability(.contentSize)
     .commands {
-      CommandMenu("表示") {
+      CommandGroup(replacing: .appSettings) {
+        Button("設定を開く") {
+          appDelegate.showSettingsWindow { openWindow(id: "settings") }
+        }
+          .keyboardShortcut(",", modifiers: [.control, .command])
+      }
+      CommandGroup(after: .sidebar) {
         Button("フルスクリーン切替") { model.toggleFullScreen() }
           .keyboardShortcut("f", modifiers: [.control, .command])
           .disabled(model.settings.role != .main)
-        Button(model.overlayVisible ? "状態表示を隠す" : "状態表示を表示") {
-          model.overlayVisible.toggle()
+        Button(L10n.string(model.overlayVisible ? "状態表示を隠す" : "状態表示を表示")) {
+          settings.showStatisticsOverlay.toggle()
         }
         .keyboardShortcut("i", modifiers: [.control, .command])
       }
@@ -223,6 +225,7 @@ struct MacRemoteApp: App {
   }
 
   private func startModelIfNeeded() {
+    model.overlayVisible = settings.showStatisticsOverlay
     model.onApprovalRequested = { appDelegate.showMainWindow() }
     guard !IdentityStoreProvider.isTestHost, !didStart else { return }
     didStart = true
@@ -237,18 +240,21 @@ private struct MenuBarContents: View {
   @Environment(\.openWindow) private var openWindow
 
   var body: some View {
-    Text(model.connected ? "接続中: \(model.remoteName)" : model.status)
+    Text("MacRemote").font(.headline)
+    Divider()
+    Text(model.connected ? L10n.format("接続中: %@", model.remoteName) : model.status)
       .lineLimit(1)
       .onAppear { installWindowOpener() }
     Divider()
     Button("ウィンドウを開く") { appDelegate.showMainWindow() }
+    Button("設定を開く") { appDelegate.showSettingsWindow { openWindow(id: "settings") } }
     if model.settings.role == .main {
       if model.peers.isEmpty {
         Text("接続先を検索中")
       } else {
         Menu("接続先") {
           ForEach(model.peers) { peer in
-            Button("\(peer.name) — 接続") {
+            Button(L10n.format("%@ — 接続", peer.name)) {
               appDelegate.showMainWindow()
               model.connect(to: peer)
             }
@@ -274,7 +280,7 @@ private struct MenuBarContents: View {
   }
 }
 
-private final class MacRemoteAppDelegate: NSObject, NSApplicationDelegate {
+final class MacRemoteAppDelegate: NSObject, NSApplicationDelegate {
   weak var mainWindow: NSWindow?
   var openMainWindow: (() -> Void)?
   private var pendingOpenRequest = false
@@ -282,9 +288,6 @@ private final class MacRemoteAppDelegate: NSObject, NSApplicationDelegate {
 
   func applicationDidFinishLaunching(_ notification: Notification) {
     NSApp.setActivationPolicy(.regular)
-    NotificationCenter.default.addObserver(
-      self, selector: #selector(windowBecameKey), name: NSWindow.didBecomeKeyNotification,
-      object: nil)
     NotificationCenter.default.addObserver(
       self, selector: #selector(windowClosed), name: NSWindow.willCloseNotification, object: nil)
     DistributedNotificationCenter.default().addObserver(
@@ -348,12 +351,10 @@ private final class MacRemoteAppDelegate: NSObject, NSApplicationDelegate {
     showMainWindow()
   }
 
-  @objc private func windowBecameKey(_ notification: Notification) {
-    guard let window = notification.object as? NSWindow,
-      window.sheetParent == nil, window.styleMask.contains(.titled)
-    else { return }
+  func showSettingsWindow(_ open: () -> Void) {
     NSApp.setActivationPolicy(.regular)
-    setMainWindow(window)
+    open()
+    DispatchQueue.main.async { NSApp.activate() }
   }
 
   @objc private func windowClosed(_ notification: Notification) {
@@ -381,7 +382,7 @@ private struct MainWindow: View {
 
   var body: some View {
     VStack(spacing: 0) {
-      if !isFullScreen {
+      if !isFullScreen && !model.connected {
         SettingsPanel(settings: settings, model: model)
         Divider()
       }
@@ -401,9 +402,6 @@ private struct MainWindow: View {
         appDelegate.setMainWindow(hostWindow)
         isFullScreen = hostWindow.styleMask.contains(.fullScreen)
       }
-    }
-    .onChange(of: settings.clipboardSharingEnabled) { _, enabled in
-      model.setClipboardSharingEnabled(enabled)
     }
     .background(
       WindowReader(window: $hostWindow) { appDelegate.setMainWindow($0) }
@@ -476,22 +474,18 @@ private struct SettingsPanel: View {
   @ObservedObject var model: RemoteSessionModel
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 12) {
-      HStack(alignment: .center, spacing: 18) {
-        VStack(alignment: .leading, spacing: 8) {
-          Text("macRemote").font(.title2.bold())
+    Form {
+      Section("基本設定") {
+        LabeledContent("役割") {
           Picker("役割", selection: $settings.role) {
-            ForEach(DeviceRole.allCases) { role in
-              Text(role.title).tag(role)
-            }
+            ForEach(DeviceRole.allCases) { role in Text(role.title).tag(role) }
           }
+          .labelsHidden()
           .pickerStyle(.segmented)
-          .frame(width: 230)
+          .frame(maxWidth: 300)
         }
-
-        VStack(alignment: .leading, spacing: 8) {
-          Text("インターフェース")
-          HStack(spacing: 8) {
+        LabeledContent("インターフェース") {
+          HStack {
             Picker("インターフェース", selection: Binding(
               get: { settings.interfaceName },
               set: { value in
@@ -499,88 +493,82 @@ private struct SettingsPanel: View {
                 settings.interfaceName = value
                 model.restart(settings: settings.snapshot)
               })) {
-              Text("自動（ケーブル）")
-                .tag(NetworkInterfaceSelection.automaticName)
-              ForEach(model.interfaceOptions) { option in
-                Text(option.title).tag(option.name)
-              }
+              Text("自動（ケーブル）").tag(NetworkInterfaceSelection.automaticName)
+              ForEach(model.interfaceOptions) { option in Text(option.title).tag(option.name) }
             }
             .labelsHidden()
-            .frame(width: 290)
             .disabled(model.connected || model.connecting || model.isExploring)
-
-            Button(model.isExploring
-              ? "探索中…（残り \(model.explorationSecondsRemaining ?? 0) 秒）／中止"
-              : "探索") {
-              if model.isExploring { model.cancelExploration() }
-              else { model.startExploration() }
+          Button(model.isExploring
+              ? L10n.format("探索中…（残り %lld 秒）／中止", Int64(model.explorationSecondsRemaining ?? 0))
+              : L10n.string("探索")) {
+              if model.isExploring { model.cancelExploration() } else { model.startExploration() }
             }
+            .fixedSize()
             .disabled(!model.isExploring && (model.connected || model.connecting))
           }
-          if let message = model.explorationMessage {
-            Text(message).font(.caption).foregroundStyle(.secondary)
-          }
         }
-
-        VStack(alignment: .leading, spacing: 8) {
-          Text("圧縮")
+        if let message = model.explorationMessage {
+          Text(message).font(.caption).foregroundStyle(.secondary)
+        }
+      }
+      Section("映像") {
+        if settings.role == .secondary {
+          LabeledContent(L10n.string("圧縮"), value: L10n.string("映像の設定: Main に従う"))
+        } else {
           Picker("圧縮", selection: $settings.compression) {
+            Text("自動").tag(TileCompression.automatic)
             Text("none").tag(TileCompression.none)
             Text("lz4").tag(TileCompression.lz4)
+            Text("hevc").tag(TileCompression.hevc)
           }
-          .labelsHidden()
-          .frame(width: 100)
+          if settings.compression == .hevc || settings.compression == .automatic {
+            Picker("HEVC Mbps", selection: $settings.hevcBitrateMbps) {
+              Text("自動（50 Mbps）").tag(0)
+              Text("20 Mbps").tag(20)
+              Text("50 Mbps").tag(50)
+              Text("100 Mbps").tag(100)
+            }
+          }
+          Stepper(L10n.format("ACK上限: %lld", Int64(settings.maximumInFlight)), value: $settings.maximumInFlight, in: 1...3)
         }
-
-        VStack(alignment: .leading, spacing: 8) {
-          Text("ACK上限")
-          Stepper("\(settings.maximumInFlight)", value: $settings.maximumInFlight, in: 1...3)
-            .frame(width: 110)
-        }
-        Spacer(minLength: 0)
       }
-
-      HStack(spacing: 18) {
+      Section("共有と許可") {
         Toggle("クリップボードを共有", isOn: $settings.clipboardSharingEnabled)
-          .toggleStyle(.checkbox)
-
         if settings.role == .secondary {
-          VStack(alignment: .leading, spacing: 4) {
+          HStack {
             Text("画面収録")
-            Button(model.screenPermissionGranted ? "許可済み" : "許可を確認") {
+            Spacer()
+            Button(L10n.string(model.screenPermissionGranted ? "許可済み" : "許可を確認")) {
               model.requestScreenPermission()
             }
             .disabled(model.screenPermissionGranted)
           }
-          VStack(alignment: .leading, spacing: 4) {
-            Text("キーとマウスの操作の許可")
-            Button(model.inputPostingPermissionGranted ? "許可済み" : "許可を確認") {
-              model.requestInputPostingPermission()
+          VStack(alignment: .leading, spacing: 6) {
+            HStack {
+              Text("キーとマウスの操作の許可")
+              Spacer()
+              Button(L10n.string(model.inputPostingPermissionGranted ? "許可済み" : "許可を確認")) {
+                model.requestInputPostingPermission()
+              }
+              .disabled(model.inputPostingPermissionGranted)
             }
-            .disabled(model.inputPostingPermissionGranted)
             Text("許可の確認が出ない場合は、システム設定 → プライバシーとセキュリティ → アクセシビリティの設定を確認してください")
-              .font(.caption)
-              .foregroundStyle(.secondary)
-              .fixedSize(horizontal: false, vertical: true)
-              .frame(maxWidth: 220, alignment: .leading)
+              .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Text("許可したのに反映されない場合は、MacRemote を終了して起動し直してください")
-              .font(.caption)
-              .foregroundStyle(.secondary)
-              .fixedSize(horizontal: false, vertical: true)
-              .frame(maxWidth: 220, alignment: .leading)
+              .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
           }
         }
-        Spacer(minLength: 0)
       }
     }
-    .padding(16)
+    .formStyle(.grouped)
+    .fixedSize(horizontal: false, vertical: true)
+    .scrollDisabled(true)
+    .padding(.horizontal, 8)
+    .padding(.vertical, 4)
     .background(.bar)
     .onAppear {
       model.onInterfaceSelection = { name in settings.interfaceName = name }
       model.refreshInterfaceOptions(savedName: settings.interfaceName)
-    }
-    .onReceive(Timer.publish(every: 3, on: .main, in: .common).autoconnect()) { _ in
-      model.refreshInterfaceOptions()
     }
   }
 }
@@ -607,7 +595,7 @@ private struct PeerList: View {
               Text("\(peer.name) — \(peer.interfaceName) \(model.interfaceKindTitle(for: peer.interfaceName) ?? "")")
                 .font(.headline)
               Text(
-                peer.versionMatches ? peer.address : "\(peer.address) • バージョン不一致"
+                peer.versionMatches ? peer.address : L10n.format("%@ • バージョン不一致", peer.address)
               )
               .font(.caption)
               .foregroundStyle(.secondary)
@@ -634,10 +622,10 @@ private struct SecondaryStatus: View {
       Image(systemName: "display")
         .font(.system(size: 48))
         .foregroundStyle(.secondary)
-      Text(model.connected ? "接続中: \(model.remoteName)" : "Secondary待機中")
+      Text(model.connected ? L10n.format("接続中: %@", model.remoteName) : L10n.string("Secondary待機中"))
         .font(.title2.bold())
       Text(model.status).foregroundStyle(.secondary)
-      if model.connected {
+      if model.connected && model.overlayVisible {
         StatusOverlay(model: model)
       }
     }
@@ -671,7 +659,7 @@ private struct RemoteDisplay: View {
         displayMenu
           .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
       }
-      if model.overlayVisible {
+          if model.overlayVisible {
         StatusOverlay(model: model)
           .padding(10)
       }
@@ -750,16 +738,21 @@ private struct StatusOverlay: View {
   var body: some View {
     VStack(alignment: .trailing, spacing: 3) {
       Text(model.status)
-      Text(model.remoteName.isEmpty ? "相手を待っています" : model.remoteName)
+      Text(model.remoteName.isEmpty ? L10n.string("相手を待っています") : model.remoteName)
       Text(String(format: "%.1f fps", model.framesPerSecond))
-      Text("表示→ACK送信 中央値 \(model.latencyMedianText) / p95 \(model.latencyP95Text)")
+      Text(L10n.format("表示→ACK送信 中央値 %@ / p95 %@", model.latencyMedianText, model.latencyP95Text))
       if model.settings.role == .main {
-        Text("キー→表示 中央値 \(model.inputLatencyMedianText) / p95 \(model.inputLatencyP95Text)")
-        Text(String(format: "受信 %.2f Mbps", model.receiveMegabitsPerSecond))
-        Text("復号 中央値 \(model.decodeMedianText) / p95 \(model.decodeP95Text)")
-        Text("表示 中央値 \(model.displayMedianText) / p95 \(model.displayP95Text)")
-        Text(String(format: "送信側 %.1f fps", model.senderFPS))
-        Text("送信 ACK 中央値 \(model.senderLatencyMedianText) / p95 \(model.senderLatencyP95Text)")
+        if let stream = model.receivedStream {
+          Text(stream.compression == .hevc
+            ? L10n.format("映像 HEVC（%lld Mbps）", Int64(model.settings.hevcBitrateMbps == 0 ? 50 : model.settings.hevcBitrateMbps))
+            : L10n.format("映像 %@", stream.compression == .lz4 ? "LZ4" : L10n.string("none")))
+        }
+        Text(L10n.format("キー→表示 中央値 %@ / p95 %@", model.inputLatencyMedianText, model.inputLatencyP95Text))
+        Text(L10n.format("受信 %.2f Mbps", model.receiveMegabitsPerSecond))
+        Text(L10n.format("復号 中央値 %@ / p95 %@", model.decodeMedianText, model.decodeP95Text))
+        Text(L10n.format("表示 中央値 %@ / p95 %@", model.displayMedianText, model.displayP95Text))
+        Text(L10n.format("送信側 %.1f fps", model.senderFPS))
+        Text(L10n.format("送信 ACK 中央値 %@ / p95 %@", model.senderLatencyMedianText, model.senderLatencyP95Text))
       }
     }
     .font(.system(size: 11, design: .rounded))

@@ -11,10 +11,10 @@ public enum NetworkInterfaceKind: String, CaseIterable, Equatable {
   public var title: String {
     switch self {
     case .thunderboltBridge: "Thunderbolt Bridge"
-    case .usb: "USB 接続"
-    case .wiredLAN: "有線 LAN"
+    case .usb: NSLocalizedString("USB 接続", comment: "Network interface kind")
+    case .wiredLAN: NSLocalizedString("有線 LAN", comment: "Network interface kind")
     case .wifi: "Wi-Fi"
-    case .unavailable: "見つかりません"
+    case .unavailable: NSLocalizedString("見つかりません", comment: "Network interface unavailable")
     }
   }
 
@@ -31,6 +31,19 @@ public enum NetworkInterfaceKind: String, CaseIterable, Equatable {
   public var isLAN: Bool { self == .wifi || self == .wiredLAN }
 }
 
+/// Resolves Main's automatic video codec policy from the connected interface.
+public enum VideoCompressionPolicy {
+  public static func resolve(_ requested: TileCompression, kind: NetworkInterfaceKind?) -> TileCompression {
+    guard requested == .automatic else { return requested }
+    return switch kind {
+    case .thunderboltBridge: .none
+    case .usb: .lz4
+    case .wifi, .wiredLAN: .hevc
+    case .unavailable, nil: .lz4
+    }
+  }
+}
+
 public struct NetworkInterfaceOption: Equatable, Identifiable {
   public let name: String
   public let kind: NetworkInterfaceKind
@@ -38,7 +51,10 @@ public struct NetworkInterfaceOption: Equatable, Identifiable {
 
   public var id: String { name }
   public var title: String {
-    guard let ipv4Address else { return "\(name)（\(kind.title)）" }
+    guard let ipv4Address else {
+      return String(format: NSLocalizedString("%@（%@）", comment: "Interface name and kind"),
+        name, kind.title)
+    }
     return "\(name) — \(kind.title) (\(ipv4Address))"
   }
 
@@ -160,8 +176,9 @@ public enum NetworkInterfaceInventory {
 /// Pure automatic-interface selection, independent of the host's network state.
 public enum NetworkInterfaceSelection {
   public static let automaticName = "auto"
-  public static let noCableMessage =
-    "Mac 同士をつないだケーブルが見つかりません（Thunderbolt Bridge も USB 接続も見つかりません）"
+  public static var noCableMessage: String {
+    NSLocalizedString("Mac 同士をつないだケーブルが見つかりません（Thunderbolt Bridge も USB 接続も見つかりません）", comment: "No cable found")
+  }
 
   /// A configured name is kept exact; `auto` selects bridge0 first, then cable link-local links.
   public static func select(configuredName: String, from candidates: [NetworkInterfaceCandidate])

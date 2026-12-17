@@ -41,6 +41,17 @@ public struct FrameFlowController<Frame> {
   public private(set) var pending: PendingFrame?
   private var lastNumber: UInt32?
 
+  /// Whether the ACK window can accept work without encoding a frame that cannot be sent.
+  public var hasCapacity: Bool { inFlight.count < maximumInFlight }
+
+  /// Runs expensive encoding only while the ACK window can admit its result.
+  public mutating func encodeIfCapacity<Output>(
+    _ encode: () throws -> Output
+  ) rethrows -> Output? {
+    guard hasCapacity else { return nil }
+    return try encode()
+  }
+
   /// Creates flow control with a 1–3 frame ACK window.
   public init(maximumInFlight: Int = 2) {
     self.maximumInFlight = min(3, max(1, maximumInFlight))

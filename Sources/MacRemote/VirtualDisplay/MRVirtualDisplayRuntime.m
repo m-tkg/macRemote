@@ -77,13 +77,13 @@ static BOOL MRRuntimeSupportsAPI(void) {
   SEL displayInitializer = NSSelectorFromString(@"initWithDescriptor:");
   SEL applySelector = NSSelectorFromString(@"applySettings:");
   if (!MRRuntimeSupportsAPI()) {
-    MRSetError(error, 1, @"このmacOSの仮想ディスプレイAPIを利用できません");
+    MRSetError(error, 1, NSLocalizedString(@"このmacOSの仮想ディスプレイAPIを利用できません", nil));
     return nil;
   }
 
   id descriptor = [[descriptorClass alloc] init];
   if (descriptor == nil) {
-    MRSetError(error, 2, @"仮想ディスプレイの設定オブジェクトを作成できません");
+    MRSetError(error, 2, NSLocalizedString(@"仮想ディスプレイの設定オブジェクトを作成できません", nil));
     return nil;
   }
   ((void (*)(id, SEL, id))objc_msgSend)(descriptor, NSSelectorFromString(@"setName:"), @"macRemote");
@@ -107,7 +107,7 @@ static BOOL MRRuntimeSupportsAPI(void) {
       [modeClass alloc], modeInitializer, width / scale, height / scale, (double)refreshRate);
   id settings = [[settingsClass alloc] init];
   if (mode == nil || settings == nil) {
-    MRSetError(error, 3, @"仮想ディスプレイのモードを作成できません");
+    MRSetError(error, 3, NSLocalizedString(@"仮想ディスプレイのモードを作成できません", nil));
     return nil;
   }
   ((void (*)(id, SEL, uint32_t))objc_msgSend)(settings, NSSelectorFromString(@"setHiDPI:"), scale == 2 ? 1 : 0);
@@ -116,13 +116,13 @@ static BOOL MRRuntimeSupportsAPI(void) {
   self.display = ((id (*)(id, SEL, id))objc_msgSend)(
       [displayClass alloc], displayInitializer, descriptor);
   if (self.display == nil) {
-    MRSetError(error, 4, @"仮想ディスプレイを作成できません");
+    MRSetError(error, 4, NSLocalizedString(@"仮想ディスプレイを作成できません", nil));
     return nil;
   }
   BOOL applied = ((BOOL (*)(id, SEL, id))objc_msgSend)(self.display, applySelector, settings);
   if (!applied) {
     self.display = nil;
-    MRSetError(error, 5, @"仮想ディスプレイの設定を適用できません");
+    MRSetError(error, 5, NSLocalizedString(@"仮想ディスプレイの設定を適用できません", nil));
     return nil;
   }
   return self;

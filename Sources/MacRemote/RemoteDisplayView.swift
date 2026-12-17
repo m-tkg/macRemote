@@ -58,6 +58,7 @@ final class CornerHoverTrackingView: NSView {
 final class RemoteSurfacePresenter {
   private weak var view: SurfaceView?
   private var lastSurface: IOSurface?
+  private var lastPixelBuffer: CVPixelBuffer?
   private let generationLock = NSLock()
   private var generation = SurfaceGeneration()
 
@@ -77,7 +78,8 @@ final class RemoteSurfacePresenter {
     restoreLastSurface(in: view)
   }
 
-  func display(_ surface: IOSurface, onApplied: @escaping () -> Void) {
+  func display(_ surface: IOSurface, retaining pixelBuffer: CVPixelBuffer? = nil,
+               onApplied: @escaping () -> Void) {
     generationLock.lock()
     let displayGeneration = generation.value
     generationLock.unlock()
@@ -88,6 +90,7 @@ final class RemoteSurfacePresenter {
       self.generationLock.unlock()
       guard isCurrent else { return }
       self.lastSurface = surface
+      self.lastPixelBuffer = pixelBuffer
       guard let view = self.view, view.window != nil else {
         onApplied()
         return
@@ -105,6 +108,7 @@ final class RemoteSurfacePresenter {
     generation.invalidate()
     generationLock.unlock()
     lastSurface = nil
+    lastPixelBuffer = nil
     view?.display(nil, onApplied: {})
   }
 
@@ -296,9 +300,9 @@ final class SurfaceView: NSView {
     let eventFlags =
       (event.cgEvent?.flags.rawValue ?? modifierFlags)
       & InputEvent.allowedModifierFlags
-    // The input method on Main consumes the key-down of Eisu and Kana (also when a tool such as
-    // an IME switching tool posts them), so only the key-up reaches this view. Send a full press so the
-    // input mode also switches on Secondary.
+    // The input method on Main consumes the key-down of Eisu and Kana, including when IME
+    // switching tools post them. Only the key-up reaches this view, so send a full press to switch
+    // the input mode on Secondary as well.
     let synthesizeInputModePress = !isDown
       && inputModeKeySynthesis.shouldSynthesizePressOnKeyUp(
         code: code, wasForwardedDown: forwardedKeyCodes.contains(code))

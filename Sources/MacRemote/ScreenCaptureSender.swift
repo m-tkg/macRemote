@@ -55,6 +55,7 @@ final class ScreenCaptureSender: NSObject, SCStreamOutput, SCStreamDelegate {
   private let connection: RecordConnection
   private let compression: TileCompression
   private let maximumInFlight: Int
+  private let hevcBitrateMbps: Int
   private let onStatistics: (StatisticsSummary, Double) -> Void
   private let onFailure: (Error) -> Void
   private let onBeforeVideoFrame: (UInt64) -> Void
@@ -69,8 +70,11 @@ final class ScreenCaptureSender: NSObject, SCStreamOutput, SCStreamDelegate {
 
   private var stream: SCStream?
   private var encoder: TileEncoder?
+  private var hevcEncoder: HEVCEncoder?
+  private var forceNextKeyframe = true
   private var encoderStride = 0
   private var pendingFrame: CapturedFrame?
+  private var lastCapturedFrame: CapturedFrame?
   private var workerScheduled = false
   private var stopped = false
   private var nextFrame: UInt32 = 0
@@ -97,6 +101,7 @@ final class ScreenCaptureSender: NSObject, SCStreamOutput, SCStreamDelegate {
     connection: RecordConnection,
     compression: TileCompression,
     maximumInFlight: Int,
+    hevcBitrateMbps: Int = 50,
     requestedDisplay: SCDisplay? = nil,
     requestedDisplayScale: CGFloat? = nil,
     requestedPixelSize: CGSize? = nil,
@@ -108,6 +113,7 @@ final class ScreenCaptureSender: NSObject, SCStreamOutput, SCStreamDelegate {
     self.connection = connection
     self.compression = compression
     self.maximumInFlight = min(3, max(1, maximumInFlight))
+    self.hevcBitrateMbps = [20, 50, 100].contains(hevcBitrateMbps) ? hevcBitrateMbps : 50
     self.onStatistics = onStatistics
     self.onFailure = onFailure
     self.onBeforeVideoFrame = onBeforeVideoFrame
@@ -158,7 +164,8 @@ final class ScreenCaptureSender: NSObject, SCStreamOutput, SCStreamDelegate {
             requestedScale: requestedDisplayScale)
         configuration.width = pixelWidth
         configuration.height = pixelHeight
-        configuration.pixelFormat = kCVPixelFormatType_32BGRA
+        configuration.pixelFormat = compression == .hevc
+          ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_32BGRA
         configuration.colorSpaceName = CGColorSpace.displayP3
         configuration.showsCursor = false
         let reportedRefresh = mode?.refreshRate ?? 0
@@ -207,6 +214,25 @@ final class ScreenCaptureSender: NSObject, SCStreamOutput, SCStreamDelegate {
     processingQueue.sync { nextFrame }
   }
 
+  var captureDisplay: SCDisplay? { requestedDisplay }
+  var capturePixelSize: CGSize? { requestedPixelSize }
+
+  func requestKeyframe() {
+    processingQueue.async { [weak self] in
+      guard let self else { return }
+      self.forceNextKeyframe = true
+      self.lock.lock()
+      if self.pendingFrame == nil, let last = self.lastCapturedFrame {
+        self.pendingFrame = CapturedFrame(pixelBuffer: last.pixelBuffer, dirtyRects: nil,
+          captureTime: DispatchTime.now().uptimeNanoseconds)
+      }
+      let shouldSchedule = self.pendingFrame != nil && !self.workerScheduled
+      if shouldSchedule { self.workerScheduled = true }
+      self.lock.unlock()
+      if shouldSchedule { self.processPendingIfPossible() }
+    }
+  }
+
   private func stopCapture(waiter: DispatchSemaphore?) {
     lock.lock()
     if let waiter {
@@ -236,6 +262,13 @@ final class ScreenCaptureSender: NSObject, SCStreamOutput, SCStreamDelegate {
     Task {
       await startTask?.value
       if let activeStream { try? await activeStream.stopCapture() }
+      self.processingQueue.sync {
+        self.hevcEncoder?.invalidate()
+        self.hevcEncoder = nil
+        self.lock.lock()
+        self.lastCapturedFrame = nil
+        self.lock.unlock()
+      }
       self.lock.lock()
       self.stopCleanupFinished = true
       let waiters = self.stopWaiters
@@ -346,6 +379,7 @@ final class ScreenCaptureSender: NSObject, SCStreamOutput, SCStreamDelegate {
     } else {
       pendingFrame = frame
     }
+    lastCapturedFrame = frame
     let shouldSchedule = !workerScheduled
     workerScheduled = true
     lock.unlock()
@@ -367,7 +401,7 @@ final class ScreenCaptureSender: NSObject, SCStreamOutput, SCStreamDelegate {
       lock.unlock()
       return
     }
-    guard flow.inFlight.count < maximumInFlight, let frame = pendingFrame else {
+    guard flow.hasCapacity, let frame = pendingFrame else {
       if pendingFrame != nil { retainedCount += 1 }
       workerScheduled = false
       lock.unlock()
@@ -388,6 +422,10 @@ final class ScreenCaptureSender: NSObject, SCStreamOutput, SCStreamDelegate {
   }
 
   private func process(_ frame: CapturedFrame) {
+    if compression == .hevc {
+      processHEVC(frame)
+      return
+    }
     guard CVPixelBufferLockBaseAddress(frame.pixelBuffer, .readOnly) == kCVReturnSuccess else {
       onFailure(RemoteError.invalidRecord)
       return
@@ -450,6 +488,45 @@ final class ScreenCaptureSender: NSObject, SCStreamOutput, SCStreamDelegate {
     } catch {
       onFailure(error)
     }
+  }
+
+  private func processHEVC(_ frame: CapturedFrame) {
+    let width = CVPixelBufferGetWidth(frame.pixelBuffer)
+    let height = CVPixelBufferGetHeight(frame.pixelBuffer)
+    do {
+      if hevcEncoder?.matches(width: width, height: height, bitRateMbps: hevcBitrateMbps) != true {
+        hevcEncoder?.invalidate()
+        hevcEncoder = try HEVCEncoder(width: width, height: height,
+                                      bitRate: hevcBitrateMbps * 1_000_000)
+      }
+      let number = nextFrame
+      let encodeStarted = DispatchTime.now().uptimeNanoseconds
+      guard let hevcEncoder else { throw RemoteError.invalidRecord }
+      guard let encoded = try flow.encodeIfCapacity({
+        try hevcEncoder.encode(frame.pixelBuffer,
+          captureTimeNanoseconds: frame.captureTime, forceKeyframe: forceNextKeyframe)
+      }) else { return }
+      let encodeNanoseconds = DispatchTime.now().uptimeNanoseconds &- encodeStarted
+      forceNextKeyframe = false
+      let fragments = try HEVCVideoFragment.fragments(
+        frame: number, captureTimeNanoseconds: frame.captureTime,
+        isKeyframe: encoded.1, bytes: encoded.0)
+      guard flow.offer(number, number: number, now: frame.captureTime) == number else {
+        throw RemoteError.invalidRecord
+      }
+      nextFrame &+= 1
+      let byteCount = fragments.reduce(0) { $0 + $1.encoded.count }
+      frameMetrics[number] = FrameMetrics(tileCount: 1, byteCount: byteCount,
+        encodeNanoseconds: encodeNanoseconds, captureTime: frame.captureTime)
+      sendQueue.async { [weak self] in
+        guard let self else { return }
+        do {
+          self.onBeforeVideoFrame(frame.captureTime)
+          for fragment in fragments { try self.connection.send(.video, fragment.encoded) }
+          self.lock.lock(); self.sentCount += 1; self.lock.unlock()
+        } catch { self.onFailure(error) }
+      }
+    } catch { onFailure(error) }
   }
 
   private func startDiagnostics() {

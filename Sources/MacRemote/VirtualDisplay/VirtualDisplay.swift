@@ -18,27 +18,27 @@ public enum VirtualDisplayError: LocalizedError, CustomStringConvertible {
   public var errorDescription: String? {
     switch self {
     case .classesUnavailable:
-      "このmacOSでは仮想ディスプレイを利用できません"
+      NSLocalizedString("このmacOSでは仮想ディスプレイを利用できません", comment: "Virtual display unavailable")
     case .creationFailed:
-      "仮想ディスプレイの作成に失敗しました"
+      NSLocalizedString("仮想ディスプレイの作成に失敗しました", comment: "Virtual display creation failed")
     case .settingsApplicationFailed:
-      "仮想ディスプレイの設定適用に失敗しました"
+      NSLocalizedString("仮想ディスプレイの設定適用に失敗しました", comment: "Virtual display settings failed")
     case .displayConfigurationFailed(let reason):
-      "表示構成の変更に失敗しました（\(reason)）"
+      String(format: NSLocalizedString("表示構成の変更に失敗しました（%@）", comment: "Display configuration failed"), reason)
     case .mainDisplayNotSelected:
-      "仮想ディスプレイがメインディスプレイになりませんでした"
+      NSLocalizedString("仮想ディスプレイがメインディスプレイになりませんでした", comment: "Virtual display not main")
     case .activeDisplayTimeout:
-      "仮想ディスプレイがアクティブディスプレイ一覧に現れませんでした"
+      NSLocalizedString("仮想ディスプレイがアクティブディスプレイ一覧に現れませんでした", comment: "Virtual display did not activate")
     case .captureDisplayTimeout:
-      "5秒以内に仮想ディスプレイのSCDisplayが現れませんでした"
+      NSLocalizedString("5秒以内に仮想ディスプレイのSCDisplayが現れませんでした", comment: "Virtual display capture timeout")
     case .captureContentFailed(let reason):
-      "画面一覧の取得に失敗しました（\(reason)）"
+      String(format: NSLocalizedString("画面一覧の取得に失敗しました（%@）", comment: "Display list failed"), reason)
     case .cancelled:
-      "仮想ディスプレイの準備がキャンセルされました"
+      NSLocalizedString("仮想ディスプレイの準備がキャンセルされました", comment: "Virtual display setup cancelled")
     }
   }
 
-  public var description: String { errorDescription ?? "仮想ディスプレイのエラー" }
+  public var description: String { errorDescription ?? NSLocalizedString("仮想ディスプレイのエラー", comment: "Virtual display error") }
 }
 
 public final class VirtualDisplay {
@@ -119,7 +119,7 @@ public final class VirtualDisplay {
     var config: CGDisplayConfigRef?
     let beginResult = CGBeginDisplayConfiguration(&config)
     guard beginResult == .success, let config else {
-      throw VirtualDisplayError.displayConfigurationFailed("開始コード \(beginResult.rawValue)")
+      throw VirtualDisplayError.displayConfigurationFailed(String(format: NSLocalizedString("開始コード %d", comment: "Display start status"), beginResult.rawValue))
     }
 
     let widthInPoints = CGFloat(request.width / UInt32(request.scale))
@@ -138,11 +138,11 @@ public final class VirtualDisplay {
     }
     guard result == .success else {
       CGCancelDisplayConfiguration(config)
-      throw VirtualDisplayError.displayConfigurationFailed("適用準備コード \(result.rawValue)")
+      throw VirtualDisplayError.displayConfigurationFailed(String(format: NSLocalizedString("適用準備コード %d", comment: "Display prepare status"), result.rawValue))
     }
     let completeResult = CGCompleteDisplayConfiguration(config, .forSession)
     guard completeResult == .success else {
-      throw VirtualDisplayError.displayConfigurationFailed("適用コード \(completeResult.rawValue)")
+      throw VirtualDisplayError.displayConfigurationFailed(String(format: NSLocalizedString("適用コード %d", comment: "Display apply status"), completeResult.rawValue))
     }
   }
 
@@ -174,11 +174,11 @@ public final class VirtualDisplay {
   private static func activeOrigins() throws -> [DisplayOrigin] {
     var count: UInt32 = 0
     guard CGGetActiveDisplayList(0, nil, &count) == .success else {
-      throw VirtualDisplayError.displayConfigurationFailed("ディスプレイ一覧を取得できません")
+      throw VirtualDisplayError.displayConfigurationFailed(NSLocalizedString("ディスプレイ一覧を取得できません", comment: "Could not get display list"))
     }
     var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
     guard CGGetActiveDisplayList(count, &ids, &count) == .success else {
-      throw VirtualDisplayError.displayConfigurationFailed("ディスプレイ一覧を取得できません")
+      throw VirtualDisplayError.displayConfigurationFailed(NSLocalizedString("ディスプレイ一覧を取得できません", comment: "Could not get display list"))
     }
     return ids.prefix(Int(count)).map {
       DisplayOrigin(displayID: $0, origin: CGDisplayBounds($0).origin)

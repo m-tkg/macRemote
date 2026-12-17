@@ -10,7 +10,7 @@ struct PairingApprovalView: View {
         .font(.headline)
       Text(sas)
         .font(.system(size: 42, weight: .bold, design: .monospaced))
-        .accessibilityLabel("確認コード \(sas)")
+        .accessibilityLabel(L10n.format("確認コード %@", sas))
       HStack(spacing: 12) {
         Button("一致しない") { decision(false) }
           .keyboardShortcut(.cancelAction)
