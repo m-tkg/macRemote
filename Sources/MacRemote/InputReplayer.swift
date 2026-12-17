@@ -127,6 +127,18 @@ final class InputReplayer {
   }
 }
 
-func canPostInputEvents() -> Bool {
-  CGPreflightPostEventAccess()
+func inputPostingPermissionGranted(
+  accessibilityTrusted: Bool,
+  postEventAccessGranted: Bool
+) -> Bool {
+  accessibilityTrusted || postEventAccessGranted
+}
+
+func canPostInputEvents(
+  accessibilityTrustCheck: () -> Bool = { AXIsProcessTrusted() },
+  postEventAccessCheck: () -> Bool = { CGPreflightPostEventAccess() }
+) -> Bool {
+  inputPostingPermissionGranted(
+    accessibilityTrusted: accessibilityTrustCheck(),
+    postEventAccessGranted: postEventAccessCheck())
 }

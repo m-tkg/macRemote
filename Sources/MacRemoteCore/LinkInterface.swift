@@ -1,17 +1,95 @@
 import Darwin
+import CoreWLAN
 import Foundation
+import SystemConfiguration
 
 /// Identifies the interface used for binding and IPv4 discovery.
 public struct LinkInterface {
 
   /// System interface name used by BSD socket binding.
   public let name: String
+  public let preferredIPv4Address: String?
+  public let kind: NetworkInterfaceKind?
+  private let boundInterfaceIndex: UInt32
 
   /// Creates a selectable interface reference.
-  public init(name: String = "bridge0") { self.name = name }
+  public init(
+    name: String = "bridge0", preferredIPv4Address: String? = nil,
+    kind: NetworkInterfaceKind? = nil
+  ) {
+    self.name = name
+    self.preferredIPv4Address = preferredIPv4Address
+    self.kind = kind
+    self.boundInterfaceIndex = if_nametoindex(name)
+  }
+
+  /// Returns the current interfaces with IPv4 addresses and their link properties.
+  /// Selection stays separate so callers can inject synthetic inventories in tests.
+  public static func systemCandidates() -> [NetworkInterfaceCandidate] {
+    guard let defaultRouteNames = Self.defaultRouteInterfaceNames() else { return [] }
+    let wirelessNames = Set(CWWiFiClient.shared().interfaces()?.compactMap(\.interfaceName) ?? [])
+    var kindsByName: [String: NetworkInterfaceKind] = [:]
+    let scInterfaces = SCNetworkInterfaceCopyAll() as? [SCNetworkInterface] ?? []
+    for scInterface in scInterfaces {
+      guard let name = SCNetworkInterfaceGetBSDName(scInterface) as String? else { continue }
+      let displayName = SCNetworkInterfaceGetLocalizedDisplayName(scInterface) as String? ?? ""
+      let type = SCNetworkInterfaceGetInterfaceType(scInterface) as String? ?? ""
+      if name == "bridge0" || (displayName.localizedCaseInsensitiveContains("Thunderbolt Bridge")
+        || displayName.localizedCaseInsensitiveContains("Thunderboltブリッジ")) {
+        kindsByName[name] = .thunderboltBridge
+      } else if displayName.localizedCaseInsensitiveContains("USB") {
+        kindsByName[name] = .usb
+      } else if wirelessNames.contains(name)
+        || type == (kSCNetworkInterfaceTypeIEEE80211 as String)
+      {
+        kindsByName[name] = .wifi
+      } else if type == (kSCNetworkInterfaceTypeEthernet as String) {
+        kindsByName[name] = .wiredLAN
+      }
+    }
+    var records: [NetworkInterfaceAddressRecord] = []
+    var head: UnsafeMutablePointer<ifaddrs>?
+    guard getifaddrs(&head) == 0 else { return [] }
+    defer { freeifaddrs(head) }
+    var cursor = head
+    while let item = cursor {
+      cursor = item.pointee.ifa_next
+      guard let address = item.pointee.ifa_addr else { continue }
+      let name = String(cString: item.pointee.ifa_name)
+      let flags = item.pointee.ifa_flags
+      if address.pointee.sa_family == UInt8(AF_LINK) {
+        let linkType = address.withMemoryRebound(to: sockaddr_dl.self, capacity: 1) {
+          $0.pointee.sdl_type
+        }
+        records.append(NetworkInterfaceAddressRecord(
+          name: name, family: UInt8(AF_LINK), isUp: flags & UInt32(IFF_UP) != 0,
+          isLoopback: flags & UInt32(IFF_LOOPBACK) != 0, linkType: linkType))
+      } else if address.pointee.sa_family == UInt8(AF_INET) {
+        let ipv4 = address.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
+          var value = $0.pointee.sin_addr
+          var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+          return buffer.withUnsafeMutableBufferPointer { output -> String? in
+            guard let destination = output.baseAddress else { return nil }
+            return withUnsafePointer(to: &value) { source in
+              inet_ntop(AF_INET, source, destination, socklen_t(INET_ADDRSTRLEN))
+                .map { String(cString: $0) }
+            }
+          }
+        }
+        if let ipv4 {
+          records.append(NetworkInterfaceAddressRecord(
+            name: name, family: UInt8(AF_INET), ipv4Address: ipv4,
+            isUp: flags & UInt32(IFF_UP) != 0, isLoopback: flags & UInt32(IFF_LOOPBACK) != 0))
+        }
+      }
+    }
+    return NetworkInterfaceInventory.candidates(
+      records: records, ethernetType: UInt8(IFT_ETHER), wirelessNames: wirelessNames,
+      defaultRouteNames: defaultRouteNames, kindsByName: kindsByName)
+  }
 
   /// Returns the BSD interface index, or zero when the interface is absent.
-  public var index: UInt32 { if_nametoindex(name) }
+  public var index: UInt32 { boundInterfaceIndex }
 
   /// Returns the interface IPv4 address when one is assigned.
   public func ipv4Address() -> String? { address(broadcast: false) }
@@ -21,8 +99,9 @@ public struct LinkInterface {
 
   /// Checks both the incoming interface index and source IPv4 subnet.
   public func accepts(sourceInterfaceIndex: UInt32, sourceAddress: in_addr) -> Bool {
-    let interfaceIndex = index
-    guard interfaceIndex != 0, sourceInterfaceIndex != 0, sourceInterfaceIndex == interfaceIndex
+    let currentIndex = if_nametoindex(name)
+    guard boundInterfaceIndex != 0, currentIndex == boundInterfaceIndex,
+      sourceInterfaceIndex != 0, sourceInterfaceIndex == boundInterfaceIndex
     else { return false }
     return containsIPv4Address(sourceAddress)
   }
@@ -48,6 +127,8 @@ public struct LinkInterface {
       let localAddress = interfaceAddress.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
         $0.pointee.sin_addr.s_addr
       }
+      if let preferredIPv4Address,
+        linkIPv4String(in_addr(s_addr: localAddress)) != preferredIPv4Address { continue }
       if localAddress == address.s_addr { return true }
     }
     return false
@@ -55,7 +136,7 @@ public struct LinkInterface {
 
   /// Validates that the interface exists and has an IPv4 address.
   public func validate() throws {
-    guard index != 0 else {
+    guard index != 0, if_nametoindex(name) == index else {
       throw NSError(
         domain: "LinkInterface", code: 1,
         userInfo: [NSLocalizedDescriptionKey: "ネットワークインターフェース \(name) が見つかりません"])
@@ -80,6 +161,10 @@ public struct LinkInterface {
       guard String(cString: item.pointee.ifa_name) == name,
         interfaceAddress.pointee.sa_family == UInt8(AF_INET)
       else { continue }
+      let local = interfaceAddress.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
+        $0.pointee.sin_addr
+      }
+      if let preferredIPv4Address, linkIPv4String(local) != preferredIPv4Address { continue }
       if broadcast, item.pointee.ifa_flags & UInt32(IFF_BROADCAST) == 0 { continue }
       let ptr = broadcast ? item.pointee.ifa_dstaddr : interfaceAddress
       guard let ptr, ptr.pointee.sa_family == UInt8(AF_INET) else { continue }
@@ -111,15 +196,16 @@ public struct LinkInterface {
         let netmask = item.pointee.ifa_netmask
       else { continue }
       let localAddress = address.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
-        $0.pointee.sin_addr.s_addr
+        $0.pointee.sin_addr
       }
+      if let preferredIPv4Address, linkIPv4String(localAddress) != preferredIPv4Address { continue }
       let rawNetmask = UnsafeRawPointer(netmask)
       let saLength = Int(rawNetmask.load(as: UInt8.self))
       let availableLength = min(8, saLength)
       let rawMask = UnsafeRawBufferPointer(start: rawNetmask, count: availableLength)
       guard let mask = Self.parseIPv4Netmask(rawMask) else { continue }
       if Self.addressesMatchSubnet(
-        localAddress: localAddress, remoteAddress: sourceAddress.s_addr, netmask: mask)
+        localAddress: localAddress.s_addr, remoteAddress: sourceAddress.s_addr, netmask: mask)
       {
         return true
       }
@@ -141,5 +227,44 @@ public struct LinkInterface {
     }
     let mask = maskBytes.withUnsafeBytes { $0.loadUnaligned(as: in_addr_t.self) }
     return mask == 0 ? nil : mask
+  }
+
+  static func defaultRouteInterfaceNames(from value: Any?) -> Set<String> {
+    NetworkInterfaceInventory.defaultRouteInterfaceNames(globalIPv4: value, serviceIPv4Values: [])
+  }
+
+  private static func defaultRouteInterfaceNames() -> Set<String>? {
+    guard let store = SCDynamicStoreCreate(
+      nil, "com.mtkg.macRemote.interface-resolver" as CFString, nil, nil) else { return nil }
+    let global = SCDynamicStoreCopyValue(store, "State:/Network/Global/IPv4" as CFString)
+    let keyList = SCDynamicStoreCopyKeyList(
+      store, "State:/Network/Service/.*/IPv4" as CFString)
+    let keys: [String]
+    if let keyList {
+      keys = keyList as? [String] ?? []
+    } else {
+      let status = SCError()
+      guard Self.isExpectedMissingDynamicStoreKeyList(status) else { return nil }
+      keys = []
+    }
+    let services = keys.map { SCDynamicStoreCopyValue(store, $0 as CFString) as Any? }
+    return NetworkInterfaceInventory.defaultRouteInterfaceNames(
+      globalIPv4: global, serviceIPv4Values: services)
+  }
+
+  static func isExpectedMissingDynamicStoreKeyList(_ status: Int32) -> Bool {
+    status == kSCStatusNoKey || status == kSCStatusOK
+  }
+}
+
+private func linkIPv4String(_ address: in_addr) -> String? {
+  var address = address
+  var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+  return buffer.withUnsafeMutableBufferPointer { output in
+    guard let destination = output.baseAddress else { return nil }
+    return withUnsafePointer(to: &address) { source in
+      inet_ntop(AF_INET, source, destination, socklen_t(INET_ADDRSTRLEN))
+        .map { String(cString: $0) }
+    }
   }
 }

@@ -10,25 +10,28 @@ public struct Discovery {
   /// TCP connection port.
   public static let tcpPort: UInt16 = 50511
 
-  static func makeSocket(interface: LinkInterface) throws -> Int32 {
+  static func makeSocket(interface: LinkInterface? = nil) throws -> Int32 {
     let descriptor = socket(AF_INET, SOCK_DGRAM, 0)
     guard descriptor >= 0 else {
       throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
     }
 
-    var index = interface.index
-    guard index != 0 else {
+    var index = interface?.index ?? 0
+    guard interface == nil || index != 0 else {
       Darwin.close(descriptor)
       throw NSError(domain: NSPOSIXErrorDomain, code: Int(ENXIO))
     }
     var broadcast: Int32 = 1
     var reuse: Int32 = 1
+    var reusePort: Int32 = 1
     var receiveInterface: Int32 = 1
-    let optionsOK =
+    let bindOptionOK = interface == nil || setsockopt(
+      descriptor, IPPROTO_IP, IP_BOUND_IF, &index, socklen_t(MemoryLayout<UInt32>.size)) == 0
+    let optionsOK = bindOptionOK &&
       setsockopt(
         descriptor, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size)) == 0
-      && setsockopt(
-        descriptor, IPPROTO_IP, IP_BOUND_IF, &index, socklen_t(MemoryLayout<UInt32>.size)) == 0
+      && (interface != nil || setsockopt(
+        descriptor, SOL_SOCKET, SO_REUSEPORT, &reusePort, socklen_t(MemoryLayout<Int32>.size)) == 0)
       && setsockopt(
         descriptor, IPPROTO_IP, IP_RECVIF, &receiveInterface,
         socklen_t(MemoryLayout<Int32>.size)) == 0
@@ -78,6 +81,24 @@ public struct Discovery {
     address.sin_port = port.bigEndian
     guard inet_pton(AF_INET, broadcastAddress, &address.sin_addr) == 1 else {
       throw RemoteError.invalidBeacon
+    }
+
+    if let sourceAddress = interface.preferredIPv4Address {
+      var localAddress = sockaddr_in()
+      localAddress.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+      localAddress.sin_family = sa_family_t(AF_INET)
+      localAddress.sin_port = 0
+      guard inet_pton(AF_INET, sourceAddress, &localAddress.sin_addr) == 1 else {
+        throw RemoteError.invalidBeacon
+      }
+      let bindResult = withUnsafePointer(to: &localAddress) { pointer in
+        pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { socketAddress in
+          Darwin.bind(descriptor, socketAddress, socklen_t(MemoryLayout<sockaddr_in>.size))
+        }
+      }
+      guard bindResult == 0 else {
+        throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+      }
     }
 
     let sent = data.withUnsafeBytes { buffer in

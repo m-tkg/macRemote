@@ -18,7 +18,7 @@ struct DiscoveredPeer: Identifiable, Equatable {
   let proto: UInt16
   var versionMatches: Bool { proto == protocolVersion }
 
-  var id: String { "\(address)-\(key.base64EncodedString())" }
+  var id: String { "\(key.base64EncodedString())-\(interfaceName)-\(address)" }
 }
 
 private struct PeerObservation {
@@ -49,7 +49,9 @@ private struct QueuedInputEvent {
   let generation: UInt64
 }
 
-private struct PeerRequestedDisconnect: Error {}
+private struct PeerRequestedDisconnect: LocalizedError {
+  var errorDescription: String? { "相手が接続を閉じました" }
+}
 
 private final class ConnectionHeartbeat {
   private let lock = NSLock()
@@ -226,15 +228,33 @@ private final class DisplayReconfigurationMonitor {
   }
 }
 
+protocol SessionTCPListener: AnyObject {
+  func accept(timeout: TimeInterval) throws -> SocketTransport?
+  func close()
+}
+
+extension TCPListener: SessionTCPListener {}
+
+protocol SessionBeaconListener: AnyObject {
+  func updateInterfaces(_ interfaces: [LinkInterface])
+  func receiveNextWithInterface(timeout: TimeInterval) throws -> (Beacon, String, String)?
+  func close()
+}
+
+extension BeaconListener: SessionBeaconListener {}
+
 final class RemoteSessionModel: ObservableObject {
   @Published private(set) var settings = SessionSettings(
-    role: .main, interfaceName: "bridge0", compression: .none, maximumInFlight: 3,
+    role: .main, interfaceName: NetworkInterfaceSelection.automaticName,
+    compression: .none, maximumInFlight: 3,
     clipboardSharingEnabled: true)
   @Published private(set) var peers: [DiscoveredPeer] = []
+  @Published private(set) var interfaceOptions: [NetworkInterfaceOption] = []
+  @Published private(set) var explorationSecondsRemaining: Int?
+  @Published private(set) var explorationMessage: String?
   @Published private(set) var status = "停止中"
   @Published private(set) var connected = false
   @Published private(set) var connecting = false
-  @Published private(set) var reconnecting = false
   @Published private(set) var receiveMegabitsPerSecond = 0.0
   @Published private(set) var inputLatencyMedianText = "—"
   @Published private(set) var inputLatencyP95Text = "—"
@@ -258,11 +278,13 @@ final class RemoteSessionModel: ObservableObject {
   @Published var overlayVisible = true
   @Published private(set) var approvalSAS: String?
   var onApprovalRequested: (() -> Void)?
+  var onInterfaceSelection: ((String) -> Void)?
   @Published private(set) var availableDisplays: [DisplayDescriptor] = []
   @Published private(set) var selectedDisplay: DisplaySelection?
 
   private let bootstrapQueue = DispatchQueue(label: "com.mtkg.macRemote.bootstrap")
   private let discoveryQueue = DispatchQueue(label: "com.mtkg.macRemote.discovery", qos: .utility)
+  private let interfaceInventoryQueue = DispatchQueue(label: "com.mtkg.macRemote.interface-inventory", qos: .utility)
   private let beaconQueue = DispatchQueue(label: "com.mtkg.macRemote.beacons", qos: .utility)
   private let acceptQueue = DispatchQueue(label: "com.mtkg.macRemote.accept", qos: .userInitiated)
   private let connectionQueue = DispatchQueue(
@@ -273,6 +295,7 @@ final class RemoteSessionModel: ObservableObject {
   private let approvalLock = NSLock()
   private let peerLock = NSLock()
   private let permissionLock = NSLock()
+  private let explorationLock = NSLock()
   private let inputQueueLock = NSLock()
   private let inputMetricsLock = NSLock()
   private let pendingInputSequenceLock = NSLock()
@@ -281,14 +304,22 @@ final class RemoteSessionModel: ObservableObject {
   private var inputDrainScheduled = false
   private var clipboardPollTimer: DispatchSourceTimer?
   private var inputPostingPermissionTimer: DispatchSourceTimer?
+  private var explorationTimer: DispatchSourceTimer?
+  private var explorationSettleWorkItem: DispatchWorkItem?
+  private var explorationState: InterfaceExplorationState
+  private var explorationPeersByInterface: [String: DiscoveredPeer] = [:]
   private var clipboardPollingConnectionID: ObjectIdentifier?
   private var clipboardSyncState = ClipboardSyncState()
   private let clipboardPasteboard: ClipboardPasteboard
   private var activeRun = 0
   private var isActive = false
   private var beaconStopSemaphore: DispatchSemaphore?
-  private var tcpListener: TCPListener?
-  private var beaconListener: BeaconListener?
+  private var discoveryModeWakeSemaphore: DispatchSemaphore?
+  private var acceptModeWakeSemaphore: DispatchSemaphore?
+  private var beaconModeWakeSemaphore: DispatchSemaphore?
+  private var tcpListeners: [SessionTCPListener] = []
+  private var beaconListeners: [SessionBeaconListener] = []
+  private var activeInterfaceCandidates: [LinkInterface] = []
   private var recordConnection: RecordConnection?
   private var socketTransport: SocketTransport?
   private var activeSockets: [ObjectIdentifier: SocketTransport] = [:]
@@ -311,12 +342,23 @@ final class RemoteSessionModel: ObservableObject {
   private var secondaryClaimID: UUID?
   private var permissionSnapshot = false
   private var inputPostingPermissionSnapshot = false
+  private var interfaceModeGeneration: UInt64 = 0
+  private var configuredInterfaceName = NetworkInterfaceSelection.automaticName
+  private var interfaceCandidateCache: [NetworkInterfaceCandidate] = []
+  private var interfaceCandidateCacheUpdatedAt: UInt64 = 0
   private let identityService: String
   private let peerService: String
   private let beaconPort: UInt16
   private let tcpPort: UInt16
   private let beaconDestinationAddress: String?
   private let screenPermissionCheck: () -> Bool
+  private let inputPostingPermissionCheck: () -> Bool
+  private let inputPostingPermissionRequest: () -> Bool
+  private let interfaceResolver: (String) throws -> [LinkInterface]
+  private let interfaceCandidateResolver: () -> [NetworkInterfaceCandidate]
+  private let tcpListenerFactory: (LinkInterface, UInt16) throws -> SessionTCPListener
+  private let beaconListenerFactory: ([LinkInterface], Data, UInt16) throws -> SessionBeaconListener
+  private let beaconBroadcaster: (Data, LinkInterface, UInt16, String?) throws -> Void
   private let identityStore: IdentityStoreProtocol
   private let allowsTestSessions: Bool
   private let videoLogger = Logger(subsystem: "com.mtkg.macRemote", category: "video")
@@ -325,10 +367,7 @@ final class RemoteSessionModel: ObservableObject {
   private var mainLogWindowStart = DispatchTime.now().uptimeNanoseconds
   private var mainDiagnosticReceived = 0
   private var mainDiagnosticAcked = 0
-  private var lastPeer: DiscoveredPeer?
-  private var reconnectAttempt = 0
-  private var reconnectGeneration: UInt64 = 0
-  private var reconnectWorkItem: DispatchWorkItem?
+  private var connectGeneration: UInt64 = 0
   private var receivedVideoBytes: UInt64 = 0
   private var receiveRateWindowStart = DispatchTime.now().uptimeNanoseconds
   private var nextInputSequence: UInt64 = 1
@@ -344,6 +383,14 @@ final class RemoteSessionModel: ObservableObject {
     tcpPort: UInt16 = Discovery.tcpPort,
     beaconDestinationAddress: String? = nil,
     screenPermissionCheck: @escaping () -> Bool = CGPreflightScreenCaptureAccess,
+    inputPostingPermissionCheck: @escaping () -> Bool = { canPostInputEvents() },
+    inputPostingPermissionRequest: @escaping () -> Bool = { CGRequestPostEventAccess() },
+    interfaceResolver: ((String) throws -> [LinkInterface])? = nil,
+    interfaceCandidateResolver: (() -> [NetworkInterfaceCandidate])? = nil,
+    tcpListenerFactory: ((LinkInterface, UInt16) throws -> SessionTCPListener)? = nil,
+    beaconListenerFactory: (([LinkInterface], Data, UInt16) throws -> SessionBeaconListener)? = nil,
+    beaconBroadcaster: ((Data, LinkInterface, UInt16, String?) throws -> Void)? = nil,
+    explorationClock: @escaping () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
     identityStore: IdentityStoreProtocol = IdentityStoreProvider.current,
     allowsTestSessions: Bool = false,
     clipboardPasteboard: ClipboardPasteboard? = nil
@@ -354,6 +401,20 @@ final class RemoteSessionModel: ObservableObject {
     self.tcpPort = tcpPort
     self.beaconDestinationAddress = beaconDestinationAddress
     self.screenPermissionCheck = screenPermissionCheck
+    self.inputPostingPermissionCheck = inputPostingPermissionCheck
+    self.inputPostingPermissionRequest = inputPostingPermissionRequest
+    self.interfaceResolver = interfaceResolver ?? { try Self.resolveInterfaces($0) }
+    self.interfaceCandidateResolver = interfaceCandidateResolver ?? { LinkInterface.systemCandidates() }
+    self.tcpListenerFactory = tcpListenerFactory ?? {
+      try TCPListener(interface: $0, port: $1)
+    }
+    self.beaconListenerFactory = beaconListenerFactory ?? {
+      try BeaconListener(interfaces: $0, ownKey: $1, port: $2)
+    }
+    self.beaconBroadcaster = beaconBroadcaster ?? { data, interface, port, destination in
+      try Discovery.broadcast(data, interface: interface, port: port, destinationAddress: destination)
+    }
+    self.explorationState = InterfaceExplorationState(clock: explorationClock)
     self.identityStore = identityStore
     self.allowsTestSessions = allowsTestSessions
     self.clipboardPasteboard =
@@ -363,6 +424,10 @@ final class RemoteSessionModel: ObservableObject {
   }
 
   deinit {
+    if let timer = explorationTimer {
+      timer.setEventHandler {}
+      timer.cancel()
+    }
     if let timer = inputPostingPermissionTimer {
       let cancel = {
         timer.setEventHandler {}
@@ -378,15 +443,226 @@ final class RemoteSessionModel: ObservableObject {
       set: { if !$0 { self.resolveApproval(false) } })
   }
 
+  var isExploring: Bool { explorationSecondsRemaining != nil }
+
+  func refreshInterfaceOptions(savedName overrideName: String? = nil) {
+    let savedName = overrideName ?? interfaceModeSnapshot().configuredName
+    interfaceInventoryQueue.async { [weak self] in
+      guard let self else { return }
+      let candidates = self.interfaceCandidateResolver()
+      self.stateLock.lock()
+      self.interfaceCandidateCache = candidates
+      self.interfaceCandidateCacheUpdatedAt = DispatchTime.now().uptimeNanoseconds
+      self.stateLock.unlock()
+      let options = NetworkInterfaceSelection.options(from: candidates, savedName: savedName)
+      DispatchQueue.main.async { [weak self] in
+        guard let self, self.interfaceOptions != options else { return }
+        self.interfaceOptions = options
+      }
+    }
+  }
+
+  func interfaceKindTitle(for interfaceName: String) -> String? {
+    interfaceKind(for: interfaceName)?.title
+  }
+
+  private func interfaceKind(for interfaceName: String) -> NetworkInterfaceKind? {
+    stateLock.lock()
+    defer { stateLock.unlock() }
+    return interfaceCandidateCache.first(where: { $0.name == interfaceName }).flatMap {
+      NetworkInterfaceSelection.effectiveKind(for: $0)
+    }
+  }
+
+  func startExploration() {
+    guard Thread.isMainThread else {
+      DispatchQueue.main.async { [weak self] in self?.startExploration() }
+      return
+    }
+    let originalSelection = interfaceModeSnapshot().configuredName
+    explorationLock.lock()
+    guard !explorationState.isActive, Self.canStartExploration(connected: connected, connecting: connecting)
+    else { explorationLock.unlock(); return }
+    explorationState.start(originalSelection: originalSelection)
+    explorationPeersByInterface.removeAll()
+    explorationLock.unlock()
+    explorationMessage = nil
+    explorationSecondsRemaining = 60
+    explorationSettleWorkItem?.cancel()
+    let timer = DispatchSource.makeTimerSource(queue: .main)
+    timer.schedule(deadline: .now() + 1, repeating: 1)
+    timer.setEventHandler { [weak self] in self?.updateExplorationClock() }
+    explorationTimer?.cancel()
+    explorationTimer = timer
+    timer.resume()
+    signalInterfaceModeChanged()
+  }
+
+  static func canStartExploration(connected: Bool, connecting: Bool) -> Bool {
+    !connected && !connecting
+  }
+
+  static func interfaceSelectionAfterSecondaryConnection(
+    wasExploring: Bool, interfaceName: String
+  ) -> String? {
+    wasExploring ? interfaceName : nil
+  }
+
+  func adoptSecondaryConnectionInterface(_ interfaceName: String) {
+    guard settings.role == .secondary else { return }
+    explorationLock.lock()
+    let wasExploring = explorationState.cancel() != nil
+    explorationLock.unlock()
+    if let selectedInterface = Self.interfaceSelectionAfterSecondaryConnection(
+      wasExploring: wasExploring, interfaceName: interfaceName)
+    {
+      finishExploration(selectedInterfaceName: selectedInterface, message: nil)
+    }
+  }
+
+  func cancelExploration() {
+    guard Thread.isMainThread else {
+      DispatchQueue.main.async { [weak self] in self?.cancelExploration() }
+      return
+    }
+    explorationLock.lock()
+    let originalSelection = explorationState.cancel()
+    explorationLock.unlock()
+    guard let originalSelection else { return }
+    finishExploration(selectedInterfaceName: originalSelection, message: nil)
+  }
+
+  private func updateExplorationClock() {
+    explorationLock.lock()
+    let update = explorationState.update()
+    explorationLock.unlock()
+    switch update {
+    case .idle:
+      explorationSecondsRemaining = nil
+    case .exploring(let seconds):
+      explorationSecondsRemaining = seconds
+    case .found(let interfaceName):
+      finishExploration(selectedInterfaceName: interfaceName, message: nil)
+    case .timedOut(let originalSelection):
+      finishExploration(
+        selectedInterfaceName: originalSelection,
+        message: "相手が見つかりませんでした。両方の Mac で『探索』を押してください")
+    }
+  }
+
+  func noteExplorationPeer(_ peer: DiscoveredPeer, interface: LinkInterface) {
+    guard let kind = interface.kind, peer.versionMatches else { return }
+    explorationLock.lock()
+    guard explorationState.isActive else { explorationLock.unlock(); return }
+    explorationState.recordFound(interfaceName: interface.name, kind: kind)
+    explorationLock.unlock()
+    DispatchQueue.main.async { [weak self] in
+      guard let self else { return }
+      self.explorationLock.lock()
+      guard self.explorationState.isActive else { self.explorationLock.unlock(); return }
+      self.explorationLock.unlock()
+      self.explorationPeersByInterface[interface.name] = peer
+      guard self.explorationSettleWorkItem == nil else { return }
+      let item = DispatchWorkItem { [weak self] in self?.finishExplorationAfterDiscovery() }
+      self.explorationSettleWorkItem = item
+      DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: item)
+    }
+  }
+
+  private func finishExplorationAfterDiscovery() {
+    explorationLock.lock()
+    let selectedInterfaceName = explorationState.finishFound()
+    explorationLock.unlock()
+    guard let selectedInterfaceName else { return }
+    if let peer = explorationPeersByInterface[selectedInterfaceName] {
+      peers.removeAll { $0.key == peer.key }
+      peers.append(peer)
+    }
+    finishExploration(selectedInterfaceName: selectedInterfaceName, message: nil)
+  }
+
+  private func finishExploration(selectedInterfaceName: String, message: String?) {
+    explorationLock.lock()
+    _ = explorationState.cancel()
+    explorationLock.unlock()
+    explorationTimer?.setEventHandler {}
+    explorationTimer?.cancel()
+    explorationTimer = nil
+    explorationSettleWorkItem?.cancel()
+    explorationSettleWorkItem = nil
+    explorationSecondsRemaining = nil
+    explorationMessage = message
+    explorationPeersByInterface.removeAll()
+    settings.interfaceName = selectedInterfaceName
+    stateLock.lock()
+    configuredInterfaceName = selectedInterfaceName
+    stateLock.unlock()
+    onInterfaceSelection?(selectedInterfaceName)
+    refreshInterfaceOptions()
+    signalInterfaceModeChanged()
+  }
+
+  private func signalInterfaceModeChanged() {
+    stateLock.lock()
+    interfaceModeGeneration &+= 1
+    let semaphores = [discoveryModeWakeSemaphore, acceptModeWakeSemaphore,
+                      beaconModeWakeSemaphore].compactMap { $0 }
+    stateLock.unlock()
+    semaphores.forEach { $0.signal() }
+  }
+
+  private func interfaceModeSnapshot() -> (generation: UInt64, exploring: Bool, configuredName: String) {
+    stateLock.lock()
+    let generation = interfaceModeGeneration
+    let configuredName = configuredInterfaceName
+    stateLock.unlock()
+    explorationLock.lock()
+    let exploring = explorationState.isActive
+    explorationLock.unlock()
+    return (generation, exploring, configuredName)
+  }
+
+  func interfacesForCurrentMode(configuredName: String) throws -> [LinkInterface] {
+    let mode = interfaceModeSnapshot()
+    let configuredName = mode.configuredName.lowercased() == NetworkInterfaceSelection.automaticName
+      ? configuredName : mode.configuredName
+    let candidates = resolvedInterfaceCandidates()
+    if mode.exploring {
+      return NetworkInterfaceSelection.activeInterfaces(
+        configuredName: configuredName, exploring: true, from: candidates).map { candidate in
+          let kind = NetworkInterfaceSelection.effectiveKind(for: candidate)
+          return LinkInterface(
+            name: candidate.name,
+            preferredIPv4Address: nil,
+            kind: kind)
+        }
+    }
+    return try interfaceResolver(configuredName).map { interface in
+      guard let candidate = candidates.first(where: { $0.name == interface.name }) else {
+        return interface
+      }
+      let kind = NetworkInterfaceSelection.effectiveKind(for: candidate)
+      return LinkInterface(
+        name: interface.name,
+        preferredIPv4Address: NetworkInterfaceSelection.preferredIPv4Address(
+          for: candidate, configuredName: configuredName),
+        kind: kind)
+    }
+  }
+
   func start(settings: SessionSettings) {
     stop()
     self.settings = settings
+    stateLock.lock()
+    configuredInterfaceName = settings.interfaceName
+    stateLock.unlock()
+    refreshInterfaceOptions()
     if IdentityStoreProvider.isTestHost && !allowsTestSessions {
       status = "テストホストでは停止中"
       return
     }
     screenPermissionGranted = false
-    let hasInputPostingPermission = settings.role == .main || canPostInputEvents()
+    let hasInputPostingPermission = settings.role == .main || inputPostingPermissionCheck()
     setInputPostingPermissionSnapshot(hasInputPostingPermission)
     inputPostingPermissionGranted = hasInputPostingPermission
     setPermissionSnapshot(false)
@@ -395,7 +671,13 @@ final class RemoteSessionModel: ObservableObject {
     let run = activeRun
     isActive = true
     let stopSemaphore = DispatchSemaphore(value: 0)
+    let discoveryModeWakeSemaphore = DispatchSemaphore(value: 0)
+    let acceptModeWakeSemaphore = DispatchSemaphore(value: 0)
+    let beaconModeWakeSemaphore = DispatchSemaphore(value: 0)
     beaconStopSemaphore = stopSemaphore
+    self.discoveryModeWakeSemaphore = discoveryModeWakeSemaphore
+    self.acceptModeWakeSemaphore = acceptModeWakeSemaphore
+    self.beaconModeWakeSemaphore = beaconModeWakeSemaphore
     stateLock.unlock()
     status = settings.role == .main ? "Secondaryを検索中" : "Secondary待機中"
     if settings.role == .secondary { scheduleInputPostingPermissionRefresh(run: run) }
@@ -420,10 +702,13 @@ final class RemoteSessionModel: ObservableObject {
           self.screenPermissionGranted = hasPermission
         }
         self.startDiscovery(
-          run: run, identity: identity, settings: settings, stopSemaphore: stopSemaphore)
+          run: run, identity: identity, settings: settings, stopSemaphore: stopSemaphore,
+          modeWakeSemaphore: discoveryModeWakeSemaphore)
         if settings.role == .secondary {
           self.startSecondary(
-            run: run, identity: identity, settings: settings, stopSemaphore: stopSemaphore)
+            run: run, identity: identity, settings: settings, stopSemaphore: stopSemaphore,
+            acceptModeWakeSemaphore: acceptModeWakeSemaphore,
+            beaconModeWakeSemaphore: beaconModeWakeSemaphore)
         }
       } catch {
         self.stateLock.lock()
@@ -442,18 +727,25 @@ final class RemoteSessionModel: ObservableObject {
   func stop() {
     stopClipboardPolling()
     stopInputPostingPermissionRefresh()
-    reconnectWorkItem?.cancel()
-    reconnectWorkItem = nil
-    reconnectAttempt = 0
-    reconnecting = false
+    explorationTimer?.setEventHandler {}
+    explorationTimer?.cancel()
+    explorationTimer = nil
+    explorationSettleWorkItem?.cancel()
+    explorationSettleWorkItem = nil
+    explorationSecondsRemaining = nil
+    explorationMessage = nil
+    explorationLock.lock()
+    _ = explorationState.cancel()
+    explorationPeersByInterface.removeAll()
+    explorationLock.unlock()
     connecting = false
-    lastPeer = nil
     stateLock.lock()
-    reconnectGeneration &+= 1
+    connectGeneration &+= 1
+    interfaceModeGeneration &+= 1
     isActive = false
     activeRun += 1
-    let listener = tcpListener
-    let beaconListener = beaconListener
+    let listeners = tcpListeners
+    let discoveryListeners = beaconListeners
     let sockets = Array(activeSockets.values)
     intentionalSockets.removeAll()
     let sender = captureSender
@@ -462,9 +754,15 @@ final class RemoteSessionModel: ObservableObject {
     let display = virtualDisplay
     let cancelCaptureWait = captureWaitCancellation
     let stopSemaphore = beaconStopSemaphore
+    let modeSemaphores = [discoveryModeWakeSemaphore, acceptModeWakeSemaphore,
+                          beaconModeWakeSemaphore].compactMap { $0 }
     beaconStopSemaphore = nil
-    tcpListener = nil
-    self.beaconListener = nil
+    discoveryModeWakeSemaphore = nil
+    acceptModeWakeSemaphore = nil
+    beaconModeWakeSemaphore = nil
+    tcpListeners.removeAll()
+    beaconListeners.removeAll()
+    activeInterfaceCandidates.removeAll()
     recordConnection = nil
     socketTransport = nil
     activeSockets.removeAll()
@@ -481,6 +779,9 @@ final class RemoteSessionModel: ObservableObject {
     identity = nil
     stateLock.unlock()
     stopSemaphore?.signal()
+    stopSemaphore?.signal()
+    stopSemaphore?.signal()
+    modeSemaphores.forEach { $0.signal() }
 
     resetInputQueue()
     if wasMain, let connection {
@@ -491,8 +792,8 @@ final class RemoteSessionModel: ObservableObject {
     }
     inputReplayer.suspend(timestamp: DispatchTime.now().uptimeNanoseconds)
 
-    listener?.close()
-    beaconListener?.close()
+    listeners.forEach { $0.close() }
+    discoveryListeners.forEach { $0.close() }
     for socket in sockets { socket.close() }
     sender?.stop()
     cancelCaptureWait?()
@@ -530,7 +831,8 @@ final class RemoteSessionModel: ObservableObject {
   }
 
   func requestInputPostingPermission() {
-    inputPostingPermissionGranted = CGRequestPostEventAccess()
+    let requestedPermission = inputPostingPermissionRequest()
+    inputPostingPermissionGranted = requestedPermission || inputPostingPermissionCheck()
     setInputPostingPermissionSnapshot(inputPostingPermissionGranted)
     if !inputPostingPermissionGranted {
       status = "システム設定でキーとマウスの操作を許可してください"
@@ -597,7 +899,7 @@ final class RemoteSessionModel: ObservableObject {
         self.stopInputPostingPermissionRefresh()
         return
       }
-      let trusted = canPostInputEvents()
+      let trusted = self.inputPostingPermissionCheck()
       let previous = self.hasInputPostingPermission
       self.setInputPostingPermissionSnapshot(trusted)
       self.inputPostingPermissionGranted = trusted
@@ -887,15 +1189,34 @@ final class RemoteSessionModel: ObservableObject {
     }
     stateLock.lock()
     let isKeychainReady = keychainReady
-    let attemptGeneration = reconnectGeneration
+    let attemptGeneration = connectGeneration
     stateLock.unlock()
-    guard settings.role == .main, isKeychainReady, !connecting, !connected else { return }
+    guard settings.role == .main, isKeychainReady, !connecting, !connected,
+      peer.ready, peer.versionMatches else { return }
+    if isExploring {
+      finishExploration(selectedInterfaceName: peer.interfaceName, message: nil)
+    }
+    let candidateInterfaces = currentInterfaceCandidates()
+    guard Self.peerIsAllowedForConnection(
+      peer, configuredInterfaceName: settings.interfaceName, candidates: candidateInterfaces)
+    else { return }
+    let currentSettings = settings
+    let isAutomatic = currentSettings.interfaceName.lowercased()
+      == NetworkInterfaceSelection.automaticName
+    let interface: LinkInterface
+    if isAutomatic {
+      guard let candidate = candidateInterfaces.first(where: { $0.name == peer.interfaceName })
+      else {
+        status = NetworkInterfaceSelection.noCableMessage
+        return
+      }
+      interface = candidate
+    } else {
+      interface = LinkInterface(
+        name: peer.interfaceName.isEmpty ? currentSettings.interfaceName : peer.interfaceName)
+    }
     resetInputQueue()
     stopClipboardPolling()
-    let isReconnectAttempt = reconnecting
-    lastPeer = peer
-    reconnectWorkItem?.cancel()
-    reconnectWorkItem = nil
     selectedDisplay = nil
     availableDisplays = []
     displayTransitioning = true
@@ -903,17 +1224,16 @@ final class RemoteSessionModel: ObservableObject {
     connecting = true
     status = "\(peer.name) に接続中"
     videoLogger.info(
-      "connect start reconnect=\(isReconnectAttempt, privacy: .public) generation=\(attemptGeneration, privacy: .public)"
+      "connect start generation=\(attemptGeneration, privacy: .public)"
     )
     let run = currentRun()
-    let currentSettings = settings
-    let interface = LinkInterface(name: currentSettings.interfaceName)
     let request: DisplayRequest
     do {
       request = try Self.displayRequest(for: NSScreen.main ?? NSScreen.screens.first)
     } catch {
       connecting = false
       status = "画面サイズを取得できませんでした: \(error.localizedDescription)"
+      displayTransitioning = false
       return
     }
     connectionQueue.async { [weak self] in
@@ -921,10 +1241,10 @@ final class RemoteSessionModel: ObservableObject {
       var socket: SocketTransport?
       do {
         let connectedSocket = try SocketTransport.connect(
-          host: peer.address, port: self.tcpPort, interface: interface)
+          host: peer.address, port: self.tcpPort, interface: interface, timeout: 3)
         socket = connectedSocket
         guard self.trackSocket(
-          connectedSocket, run: run, expectedReconnectGeneration: attemptGeneration)
+          connectedSocket, run: run, expectedConnectGeneration: attemptGeneration)
         else { return }
         let identity = try self.currentIdentity(run: run)
         let result = try Pairing.authenticate(
@@ -946,7 +1266,7 @@ final class RemoteSessionModel: ObservableObject {
         guard
           self.installConnection(
             result.0, socket: connectedSocket, sender: nil, run: run,
-            expectedReconnectGeneration: attemptGeneration)
+            expectedConnectGeneration: attemptGeneration)
         else {
           self.untrackSocket(connectedSocket)
           return
@@ -954,68 +1274,27 @@ final class RemoteSessionModel: ObservableObject {
         try result.0.send(.control, ControlMessage.displayRequest(request).encoded)
         self.publishConnected(
           name: peer.name, run: run, socket: connectedSocket,
-          expectedReconnectGeneration: attemptGeneration)
+          expectedConnectGeneration: attemptGeneration, interfaceName: interface.name)
         self.receiveMain(connection: result.0, socket: connectedSocket, run: run)
       } catch {
         socket?.close()
-        if isReconnectAttempt {
-          if let socket { self.untrackSocket(socket) }
-          DispatchQueue.main.async {
-            guard self.isRunActive(run), self.reconnecting,
-              self.isReconnectGenerationCurrent(attemptGeneration),
-              self.shouldContinueReconnect(after: error)
-            else {
-              if self.isRunActive(run), self.isReconnectGenerationCurrent(attemptGeneration) {
-                self.cancelReconnect()
-              }
-              return
-            }
-            self.connecting = false
-            self.scheduleReconnectAttempt()
-          }
-        } else if let socket {
+        if let socket {
           self.publishDisconnected(error: error, run: run, socket: socket)
         } else {
           DispatchQueue.main.async {
             guard self.isRunActive(run),
-              self.isReconnectGenerationCurrent(attemptGeneration)
+              self.isConnectGenerationCurrent(attemptGeneration)
             else { return }
-            self.connecting = false
+            self.returnToPeerList(error: error, userInitiated: false)
           }
         }
       }
     }
   }
 
-  func cancelReconnect() {
-    reconnectWorkItem?.cancel()
-    reconnectWorkItem = nil
-    stateLock.lock()
-    reconnectGeneration &+= 1
-    let sockets = Array(activeSockets.values)
-    for socket in sockets { intentionalSockets.insert(ObjectIdentifier(socket)) }
-    stateLock.unlock()
-    sockets.forEach { $0.close() }
-    reconnecting = false
-    connecting = false
-    reconnectAttempt = 0
-    lastPeer = nil
-    cancelApproval()
-    selectedDisplay = nil
-    availableDisplays = []
-    receivedStream = nil
-    displayTransitioning = false
-    surfacePresenter.clear()
-    status = "切断されました"
-  }
-
   func disconnect() {
     guard Thread.isMainThread else {
       DispatchQueue.main.async { [weak self] in self?.disconnect() }
-      return
-    }
-    if reconnecting {
-      cancelReconnect()
       return
     }
     stateLock.lock()
@@ -1028,9 +1307,7 @@ final class RemoteSessionModel: ObservableObject {
       stateLock.unlock()
       return
     }
-    reconnectWorkItem?.cancel()
-    reconnectWorkItem = nil
-    reconnectGeneration &+= 1
+    connectGeneration &+= 1
     for activeSocket in sockets {
       intentionalSockets.insert(ObjectIdentifier(activeSocket))
     }
@@ -1057,41 +1334,8 @@ final class RemoteSessionModel: ObservableObject {
         }
       }
       stateLock.unlock()
-      connecting = false
-      reconnecting = false
-      connected = false
-      lastPeer = nil
-      displayTransitioning = false
-      importantNotice = nil
-      availableDisplays = []
-      selectedDisplay = nil
-      receivedStream = nil
-      surfacePresenter.clear()
       inputReplayer.suspend(timestamp: DispatchTime.now().uptimeNanoseconds)
-      status = "切断されました"
-    }
-  }
-
-  private func scheduleReconnectAttempt() {
-    guard reconnecting, !connecting, !connected, let peer = lastPeer else { return }
-    reconnectWorkItem?.cancel()
-    let delay = ReconnectPolicy.delay(attempt: reconnectAttempt)
-    reconnectAttempt += 1
-    let item = DispatchWorkItem { [weak self] in
-      guard let self, self.reconnecting, !self.connected, !self.connecting else { return }
-      self.connect(to: self.peers.first(where: { $0.key == peer.key }) ?? peer)
-    }
-    reconnectWorkItem = item
-    DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
-  }
-
-  private func shouldContinueReconnect(after error: Error) -> Bool {
-    guard let remoteError = error as? RemoteError else { return true }
-    switch remoteError {
-    case .authenticationFailed, .versionMismatch, .peerRequestedDisconnect:
-      return false
-    default:
-      return true
+      returnToPeerList(error: nil, userInitiated: true)
     }
   }
 
@@ -1121,97 +1365,381 @@ final class RemoteSessionModel: ObservableObject {
 
   private func cancelApproval() { resolveApproval(false) }
 
+  private static func resolveInterfaces(_ configuredName: String) throws -> [LinkInterface] {
+    if configuredName.lowercased() == NetworkInterfaceSelection.automaticName {
+      let selected = NetworkInterfaceSelection.select(
+        configuredName: configuredName, from: LinkInterface.systemCandidates())
+      guard !selected.isEmpty else {
+        throw NSError(domain: "NetworkInterface", code: 1,
+                      userInfo: [NSLocalizedDescriptionKey: NetworkInterfaceSelection.noCableMessage])
+      }
+      return selected.map { candidate in
+        LinkInterface(
+          name: candidate.name,
+          preferredIPv4Address: NetworkInterfaceSelection.preferredIPv4Address(
+            for: candidate, configuredName: configuredName),
+          kind: NetworkInterfaceSelection.effectiveKind(for: candidate))
+      }
+    }
+    let interface = LinkInterface(name: configuredName)
+    try interface.validate()
+    return [interface]
+  }
+  private static func interfaceSignature(_ interface: LinkInterface) -> String {
+    "\(interface.name)#\(interface.index)=\(interface.ipv4Address() ?? "-")/\(interface.broadcastIPv4Address() ?? "-")|\(interface.preferredIPv4Address ?? "-")|\(interface.kind?.rawValue ?? "-")"
+  }
+  static func isCurrentCandidate(_ interfaceName: String, candidateNames: Set<String>) -> Bool {
+    candidateNames.contains(interfaceName)
+  }
+  static func peersOnCurrentCandidates(
+    _ peers: [DiscoveredPeer], candidateNames: Set<String>
+  ) -> [DiscoveredPeer] {
+    peers.filter { isCurrentCandidate($0.interfaceName, candidateNames: candidateNames) }
+  }
+  static func orderedPeers(_ peers: [DiscoveredPeer]) -> [DiscoveredPeer] {
+    peers.sorted {
+      let nameOrder = $0.name.localizedCaseInsensitiveCompare($1.name)
+      if nameOrder != .orderedSame { return nameOrder == .orderedAscending }
+      if $0.interfaceName != $1.interfaceName {
+        return $0.interfaceName.localizedStandardCompare($1.interfaceName) == .orderedAscending
+      }
+      return $0.address.localizedStandardCompare($1.address) == .orderedAscending
+    }
+  }
+  static func discoveredSecondary(
+    from beacon: Beacon, address: String, interfaceName: String
+  ) -> DiscoveredPeer? {
+    guard beacon.role == "secondary", let key = Data(base64Encoded: beacon.key) else { return nil }
+    return DiscoveredPeer(
+      name: beacon.name, address: address, interfaceName: interfaceName,
+      key: key, ready: beacon.ready, proto: beacon.proto)
+  }
+  private static func interfaceErrorMessage(_ configuredName: String, error: Error) -> String {
+    configuredName.lowercased() == NetworkInterfaceSelection.automaticName
+      ? NetworkInterfaceSelection.noCableMessage : error.localizedDescription
+  }
+  private static func noInterfaceMessage(_ configuredName: String) -> String {
+    configuredName.lowercased() == NetworkInterfaceSelection.automaticName
+      ? NetworkInterfaceSelection.noCableMessage
+      : "ネットワークインターフェース \(configuredName) を利用できません"
+  }
+  private func publishStatusUnlessConnected(_ value: String, run: Int) {
+    DispatchQueue.main.async { [weak self] in
+      guard let self, self.isRunActive(run),
+        !self.connected, !self.connecting else { return }
+      self.status = value
+    }
+  }
+  private static func waitingInterfaceStatus(
+    _ interfaces: [LinkInterface], showUSBWarning: Bool
+  ) -> String {
+    let sorted = interfaces.sorted { $0.name < $1.name }
+    guard !sorted.isEmpty else { return NetworkInterfaceSelection.noCableMessage }
+    let label = sorted.map { interface in
+      interface.kind.map { "\(interface.name) — \($0.title)" } ?? interface.name
+    }.joined(separator: ", ")
+    if sorted.contains(where: { $0.kind?.isLAN == true }) {
+      return "\(label)で待ち受け中。LAN 経由のため速度が落ちます。圧縮は lz4 を推奨"
+    }
+    guard showUSBWarning, !sorted.contains(where: { $0.name == "bridge0" }) else {
+      return "\(label)で待ち受け中"
+    }
+    return "\(label)で待ち受け中。USB 接続のため速度が落ちることがあります"
+  }
+  private func currentInterfaceCandidates() -> [LinkInterface] {
+    stateLock.lock()
+    defer { stateLock.unlock() }
+    return activeInterfaceCandidates
+  }
+
+  func activeInterfaceCandidatesSnapshot() -> [LinkInterface] {
+    currentInterfaceCandidates()
+  }
+
+  private func resolvedInterfaceCandidates() -> [NetworkInterfaceCandidate] {
+    interfaceInventoryQueue.sync {
+      stateLock.lock()
+      let cached = interfaceCandidateCache
+      let updatedAt = interfaceCandidateCacheUpdatedAt
+      stateLock.unlock()
+      let now = DispatchTime.now().uptimeNanoseconds
+      if !cached.isEmpty, now >= updatedAt, now - updatedAt < 1_000_000_000 {
+        return cached
+      }
+      let candidates = interfaceCandidateResolver()
+      stateLock.lock()
+      interfaceCandidateCache = candidates
+      interfaceCandidateCacheUpdatedAt = now
+      stateLock.unlock()
+      return candidates
+    }
+  }
+
+  static func peerIsAllowedForConnection(
+    _ peer: DiscoveredPeer, configuredInterfaceName: String, candidates: [LinkInterface]
+  ) -> Bool {
+    guard configuredInterfaceName.lowercased() == NetworkInterfaceSelection.automaticName else {
+      return peer.interfaceName.lowercased() == configuredInterfaceName.lowercased()
+    }
+    guard let candidate = candidates.first(where: { $0.name == peer.interfaceName }) else {
+      return false
+    }
+    guard candidate.name == "bridge0" else {
+      return NetworkInterfaceSelection.isLinkLocalIPv4(peer.address)
+        && candidate.preferredIPv4Address.map(NetworkInterfaceSelection.isLinkLocalIPv4) == true
+    }
+    return true
+  }
+
+  private func setActiveInterfaceCandidates(_ candidates: [LinkInterface], run: Int) {
+    stateLock.lock()
+    guard isActive, activeRun == run else { stateLock.unlock(); return }
+    activeInterfaceCandidates = candidates
+    stateLock.unlock()
+  }
+
   private func startDiscovery(
     run: Int, identity: HandshakeIdentity, settings: SessionSettings,
-    stopSemaphore: DispatchSemaphore
+    stopSemaphore: DispatchSemaphore, modeWakeSemaphore: DispatchSemaphore
   ) {
     discoveryQueue.async { [weak self] in
       guard let self else { return }
-      let interface = LinkInterface(name: settings.interfaceName)
-      let listener: BeaconListener
-      do {
-        listener = try BeaconListener(
-          interface: interface, ownKey: identity.publicKey, port: self.beaconPort)
-      } catch {
-        self.publishStatus("検索中: \(error.localizedDescription)", run: run)
-        return
-      }
-      self.stateLock.lock()
-      guard self.isActive, self.activeRun == run else {
-        self.stateLock.unlock()
-        listener.close()
-        return
-      }
-      self.beaconListener = listener
-      self.stateLock.unlock()
-
-      var observations: [Data: PeerObservation] = [:]
+      var listener: SessionBeaconListener?
+      var activeSignature: [String] = []
+      var observations: [String: PeerObservation] = [:]
+      var interfaces: [LinkInterface] = []
+      var nextInterfaceRefresh = 0.0
+      var lastModeGeneration: UInt64 = 0
+      var nextMainBeaconBroadcast = 0.0
       while self.isRunActive(run) {
+        let mode = self.interfaceModeSnapshot()
+        if mode.generation != lastModeGeneration {
+          lastModeGeneration = mode.generation
+          nextInterfaceRefresh = 0
+        }
+        if listener == nil {
+          do {
+            let created = try self.beaconListenerFactory(
+              interfaces, identity.publicKey, self.beaconPort)
+            self.stateLock.lock()
+            guard self.isActive && self.activeRun == run else {
+              self.stateLock.unlock()
+              created.close()
+              return
+            }
+            listener = created
+            self.beaconListeners = [created]
+            self.stateLock.unlock()
+            created.updateInterfaces(interfaces)
+          } catch {
+            self.publishStatusUnlessConnected(
+              "ビーコン受信を開始できません: \(error.localizedDescription)", run: run)
+            _ = stopSemaphore.wait(timeout: .now() + 0.5)
+            continue
+          }
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        if now >= nextInterfaceRefresh {
+          nextInterfaceRefresh = now + 3
+          do {
+            interfaces = try self.interfacesForCurrentMode(
+              configuredName: mode.configuredName)
+            let signature = interfaces.map(Self.interfaceSignature).sorted()
+            if signature != activeSignature {
+              activeSignature = signature
+              self.setActiveInterfaceCandidates(interfaces, run: run)
+              listener?.updateInterfaces(interfaces)
+              let currentNames = Set(interfaces.map(\.name))
+              observations = observations.filter {
+                currentNames.contains($0.value.peer.interfaceName)
+              }
+              self.publishPeers(observations.values.map(\.peer), run: run)
+              if interfaces.isEmpty {
+                self.publishStatusUnlessConnected(
+                  Self.noInterfaceMessage(mode.configuredName), run: run)
+              } else if settings.role == .main {
+                let interfaceLabels = interfaces.map { interface in
+                  interface.kind.map { "\(interface.name) — \($0.title)" } ?? interface.name
+                }
+                self.publishStatusUnlessConnected(
+                  "Secondaryを検索中（\(interfaceLabels.joined(separator: ", "))）",
+                  run: run)
+              }
+            }
+          } catch {
+            interfaces = []
+            self.setActiveInterfaceCandidates([], run: run)
+            listener?.updateInterfaces([])
+            activeSignature = []
+            observations.removeAll()
+            self.publishPeers([], run: run)
+            self.publishStatusUnlessConnected(
+              Self.interfaceErrorMessage(mode.configuredName, error: error), run: run)
+          }
+        }
+        guard !interfaces.isEmpty else {
+          _ = modeWakeSemaphore.wait(timeout: .now() + 0.5)
+          continue
+        }
         do {
-          var newlyObservedPeerKey: Data?
-          if let (beacon, address) = try listener.receiveNext(timeout: 1),
-            self.isRunActive(run)
+          if settings.role == .main, self.interfaceModeSnapshot().exploring,
+            ProcessInfo.processInfo.systemUptime >= nextMainBeaconBroadcast
           {
-            guard let key = Data(base64Encoded: beacon.key),
-              beacon.role != settings.role.rawValue
+            nextMainBeaconBroadcast = ProcessInfo.processInfo.systemUptime + 1
+            let beacon = Beacon(
+              role: "main", name: Self.deviceName, key: identity.publicKey, ready: true)
+            if let data = try? JSONEncoder().encode(beacon) {
+              for interface in interfaces {
+                try? self.beaconBroadcaster(
+                  data, interface, self.beaconPort, self.beaconDestinationAddress)
+              }
+            }
+          }
+          if let (beacon, address, interfaceName) = try listener?.receiveNextWithInterface(timeout: 0.5),
+            self.isRunActive(run) {
+            guard let key = Data(base64Encoded: beacon.key), beacon.role != settings.role.rawValue
             else { continue }
             self.peerLock.lock()
             self.peerNames[key] = beacon.name
             self.peerLock.unlock()
-            if settings.role == .main, beacon.role == "secondary" {
-              newlyObservedPeerKey = key
-              let peer = DiscoveredPeer(
-                name: beacon.name,
-                address: address,
-                interfaceName: interface.name,
-                key: key,
-                ready: beacon.ready,
-                proto: beacon.proto)
-              observations[key] = PeerObservation(
+            if settings.role == .main,
+              let peer = Self.discoveredSecondary(
+                from: beacon, address: address, interfaceName: interfaceName)
+            {
+              observations["\(beacon.key):\(interfaceName)"] = PeerObservation(
                 peer: peer, lastSeen: ProcessInfo.processInfo.systemUptime)
+              if mode.exploring,
+                let interface = interfaces.first(where: { $0.name == interfaceName })
+              {
+                self.noteExplorationPeer(peer, interface: interface)
+              }
             }
           }
-          let now = ProcessInfo.processInfo.systemUptime
-          observations = observations.filter { now - $0.value.lastSeen <= 4 }
-          self.publishPeers(
-            observations.values.map(\.peer), run: run,
-            newlyObservedPeerKey: newlyObservedPeerKey)
+          let observedAt = ProcessInfo.processInfo.systemUptime
+          observations = observations.filter { observedAt - $0.value.lastSeen <= 4 }
+          self.publishPeers(observations.values.map(\.peer), run: run)
         } catch {
           guard self.isRunActive(run) else { return }
-          self.publishStatus("検索中: \(error.localizedDescription)", run: run)
-          if stopSemaphore.wait(timeout: .now() + 1) == .success { return }
+          listener?.close()
+          listener = nil
+          self.stateLock.lock()
+          if self.activeRun == run { self.beaconListeners.removeAll() }
+          self.stateLock.unlock()
+          self.publishStatusUnlessConnected("検索中: \(error.localizedDescription)", run: run)
+          _ = stopSemaphore.wait(timeout: .now() + 0.5)
         }
       }
-      listener.close()
+      listener?.close()
+      self.stateLock.lock()
+      if self.activeRun == run { self.beaconListeners.removeAll() }
+      self.stateLock.unlock()
     }
   }
-
   private func startSecondary(
     run: Int, identity: HandshakeIdentity, settings: SessionSettings,
-    stopSemaphore: DispatchSemaphore
+    stopSemaphore: DispatchSemaphore, acceptModeWakeSemaphore: DispatchSemaphore,
+    beaconModeWakeSemaphore: DispatchSemaphore
   ) {
-    let interface = LinkInterface(name: settings.interfaceName)
     acceptQueue.async { [weak self] in
       guard let self else { return }
-      do {
-        try interface.validate()
-        let listener = try TCPListener(interface: interface, port: self.tcpPort)
+      var listeners: [String: SessionTCPListener] = [:]
+      var listenerErrors: [String: String] = [:]
+      var listenerSignatures: [String: String] = [:]
+      var nextInterfaceRefresh = 0.0
+      var lastModeGeneration: UInt64 = 0
+      defer {
+        listeners.values.forEach { $0.close() }
         self.stateLock.lock()
-        guard self.isActive, self.activeRun == run else {
-          self.stateLock.unlock()
-          listener.close()
-          return
-        }
-        self.tcpListener = listener
+        if self.activeRun == run { self.tcpListeners = [] }
         self.stateLock.unlock()
-        self.publishStatus("ビーコン送信中。Mainからの接続を待っています", run: run)
-        self.beaconQueue.async { [weak self] in
-          self?.broadcastBeacons(
-            run: run, identity: identity, interface: interface, stopSemaphore: stopSemaphore)
+      }
+      self.beaconQueue.async { [weak self] in
+        self?.broadcastBeacons(run: run, identity: identity, settings: settings,
+                               modeWakeSemaphore: beaconModeWakeSemaphore)
+      }
+      while self.isRunActive(run) {
+        let mode = self.interfaceModeSnapshot()
+        if mode.generation != lastModeGeneration {
+          lastModeGeneration = mode.generation
+          nextInterfaceRefresh = 0
         }
-        while self.isRunActive(run) {
+        let now = ProcessInfo.processInfo.systemUptime
+        if now >= nextInterfaceRefresh {
+          nextInterfaceRefresh = now + 3
           do {
-            let socket = try listener.accept()
+            let interfaces = try self.interfacesForCurrentMode(
+              configuredName: mode.configuredName)
+            let desired = Dictionary(
+              interfaces.map { ($0.name, Self.interfaceSignature($0)) },
+              uniquingKeysWith: { first, _ in first })
+            for name in Array(listeners.keys) {
+              guard let listener = listeners[name] else { continue }
+              if desired[name] != listenerSignatures[name] {
+                listener.close()
+                listeners.removeValue(forKey: name)
+                listenerSignatures.removeValue(forKey: name)
+              }
+            }
+            for name in Array(listenerErrors.keys) where desired[name] == nil {
+              listenerErrors.removeValue(forKey: name)
+            }
+            for interface in interfaces where listeners[interface.name] == nil {
+              do {
+                listeners[interface.name] = try self.tcpListenerFactory(interface, self.tcpPort)
+                listenerSignatures[interface.name] = desired[interface.name]
+                listenerErrors.removeValue(forKey: interface.name)
+              } catch {
+                listenerErrors[interface.name] = error.localizedDescription
+              }
+            }
+            self.stateLock.lock()
+            guard self.isActive, self.activeRun == run else {
+              self.stateLock.unlock()
+              listeners.values.forEach { $0.close() }
+              return
+            }
+            self.tcpListeners = Array(listeners.values)
+            self.stateLock.unlock()
+            let openedInterfaces = interfaces.filter { listeners[$0.name] != nil }
+            let failures = listenerErrors.sorted { $0.key < $1.key }
+              .map { "\($0.key): \($0.value)" }.joined(separator: ", ")
+            if listeners.isEmpty {
+              let message = failures.isEmpty
+                ? Self.noInterfaceMessage(mode.configuredName) : "待ち受けエラー: \(failures)"
+              self.publishStatusUnlessConnected(message, run: run)
+              _ = acceptModeWakeSemaphore.wait(timeout: .now() + 0.5)
+              continue
+            }
+            let waitingStatus = Self.waitingInterfaceStatus(
+              openedInterfaces,
+              showUSBWarning: mode.configuredName.lowercased()
+                == NetworkInterfaceSelection.automaticName)
+            self.publishStatusUnlessConnected(
+              failures.isEmpty ? waitingStatus : "\(waitingStatus)。待ち受けエラー: \(failures)",
+              run: run)
+          } catch {
+            listeners.values.forEach { $0.close() }
+            listeners.removeAll()
+            listenerErrors.removeAll()
+            listenerSignatures.removeAll()
+            self.stateLock.lock()
+            if self.activeRun == run { self.tcpListeners = [] }
+            self.stateLock.unlock()
+            self.publishStatusUnlessConnected(
+              Self.interfaceErrorMessage(mode.configuredName, error: error), run: run)
+            _ = acceptModeWakeSemaphore.wait(timeout: .now() + 0.5)
+            continue
+          }
+        }
+
+        guard !listeners.isEmpty else {
+          _ = acceptModeWakeSemaphore.wait(timeout: .now() + 0.5)
+          continue
+        }
+
+        for (interfaceName, listener) in Array(listeners) {
+          do {
+            guard let socket = try listener.accept(timeout: 0.15) else { continue }
             let claimID = UUID()
             guard self.claimSecondaryConnection(claimID, run: run) else {
               socket.close()
@@ -1229,24 +1757,31 @@ final class RemoteSessionModel: ObservableObject {
             self.connectionQueue.async { [weak self] in
               self?.handleSecondary(
                 socket: socket, identity: identity, run: run, settings: settings,
-                claimID: claimID)
+                claimID: claimID, interfaceName: interfaceName)
             }
           } catch {
-            if self.isRunActive(run) {
-              self.publishStatus("接続待機中: \(error.localizedDescription)", run: run)
-              if stopSemaphore.wait(timeout: .now() + 0.5) == .success { return }
-            }
+            guard self.isRunActive(run) else { return }
+            self.publishStatusUnlessConnected(
+              "接続待機中 (\(interfaceName)): \(error.localizedDescription)", run: run)
+            listener.close()
+            listeners.removeValue(forKey: interfaceName)
+            listenerSignatures.removeValue(forKey: interfaceName)
+            listenerErrors[interfaceName] = error.localizedDescription
+            self.stateLock.lock()
+            if self.activeRun == run { self.tcpListeners = Array(listeners.values) }
+            self.stateLock.unlock()
+            _ = stopSemaphore.wait(timeout: .now() + 0.5)
+            guard self.isRunActive(run) else { return }
+            nextInterfaceRefresh = ProcessInfo.processInfo.systemUptime + 0.5
+            break
           }
         }
-      } catch {
-        self.publishStatus("待ち受けエラー: \(error.localizedDescription)", run: run)
       }
     }
   }
-
   private func handleSecondary(
     socket: SocketTransport, identity: HandshakeIdentity, run: Int, settings: SessionSettings,
-    claimID: UUID
+    claimID: UUID, interfaceName: String
   ) {
     var sender: ScreenCaptureSender?
     var authenticatedMainKey: Data?
@@ -1393,7 +1928,7 @@ final class RemoteSessionModel: ObservableObject {
         throw VirtualDisplayError.cancelled
       }
       sender = createdSender
-      publishConnected(name: name, run: run, socket: socket)
+      publishConnected(name: name, run: run, socket: socket, interfaceName: interfaceName)
       if hasScreenPermission {
         createdSender.start()
       } else {
@@ -1413,7 +1948,6 @@ final class RemoteSessionModel: ObservableObject {
       publishStatus("接続待機中: \(error.localizedDescription)", run: run)
     }
   }
-
   private func makeSecondarySender(
     connection: RecordConnection, socket: SocketTransport, settings: SessionSettings, run: Int,
     requestedDisplay: SCDisplay?, requestedDisplayScale: UInt32?, requestedPixelSize: CGSize?,
@@ -1473,25 +2007,50 @@ final class RemoteSessionModel: ObservableObject {
   }
 
   private func broadcastBeacons(
-    run: Int, identity: HandshakeIdentity, interface: LinkInterface,
-    stopSemaphore: DispatchSemaphore
+    run: Int, identity: HandshakeIdentity, settings: SessionSettings,
+    modeWakeSemaphore: DispatchSemaphore
   ) {
+    var interfaces: [LinkInterface] = []
+    var nextInterfaceRefresh = 0.0
+    var lastModeGeneration: UInt64 = 0
     while isRunActive(run) {
-      do {
+      let mode = interfaceModeSnapshot()
+      if mode.generation != lastModeGeneration {
+        lastModeGeneration = mode.generation
+        nextInterfaceRefresh = 0
+      }
+      if ProcessInfo.processInfo.systemUptime >= nextInterfaceRefresh {
+        nextInterfaceRefresh = ProcessInfo.processInfo.systemUptime + 3
+        do {
+          interfaces = try interfacesForCurrentMode(configuredName: mode.configuredName)
+        } catch {
+          interfaces = []
+          publishStatusUnlessConnected(
+            Self.interfaceErrorMessage(mode.configuredName, error: error), run: run)
+        }
+      }
+      if !interfaces.isEmpty {
+        do {
         let beacon = Beacon(
           role: "secondary", name: Self.deviceName, key: identity.publicKey,
           ready: hasScreenPermission)
         let data = try JSONEncoder().encode(beacon)
-        try Discovery.broadcast(
-          data, interface: interface, port: beaconPort,
-          destinationAddress: beaconDestinationAddress)
-      } catch {
-        publishStatus("ビーコン送信エラー: \(error.localizedDescription)", run: run)
+        for interface in interfaces {
+          do {
+            try beaconBroadcaster(data, interface, beaconPort, beaconDestinationAddress)
+          } catch {
+            publishStatusUnlessConnected(
+              "ビーコン送信エラー (\(interface.name)): \(error.localizedDescription)", run: run)
+          }
+        }
+        } catch {
+          publishStatusUnlessConnected(
+            "ビーコンを作成できませんでした: \(error.localizedDescription)", run: run)
+        }
       }
-      if stopSemaphore.wait(timeout: .now() + 1) == .success { return }
+      _ = modeWakeSemaphore.wait(timeout: .now() + 1)
     }
   }
-
   private func receiveSecondary(
     connection: RecordConnection, socket: SocketTransport, captureState: SecondaryCaptureState,
     request: DisplayRequest, initialList: DisplayList, settings: SessionSettings, run: Int
@@ -2095,11 +2654,11 @@ final class RemoteSessionModel: ObservableObject {
 
   private func installConnection(
     _ connection: RecordConnection, socket: SocketTransport, sender: ScreenCaptureSender?, run: Int,
-    expectedReconnectGeneration: UInt64? = nil, requireInstalledSocket: Bool = false
+    expectedConnectGeneration: UInt64? = nil, requireInstalledSocket: Bool = false
   ) -> Bool {
     stateLock.lock()
     guard isActive, activeRun == run,
-      expectedReconnectGeneration == nil || reconnectGeneration == expectedReconnectGeneration,
+      expectedConnectGeneration == nil || connectGeneration == expectedConnectGeneration,
       !requireInstalledSocket || socketTransport === socket
     else {
       stateLock.unlock()
@@ -2275,12 +2834,12 @@ final class RemoteSessionModel: ObservableObject {
   }
 
   private func trackSocket(
-    _ socket: SocketTransport, run: Int, expectedReconnectGeneration: UInt64? = nil
+    _ socket: SocketTransport, run: Int, expectedConnectGeneration: UInt64? = nil
   ) -> Bool {
     stateLock.lock()
     defer { stateLock.unlock() }
     guard isActive, activeRun == run,
-      expectedReconnectGeneration == nil || reconnectGeneration == expectedReconnectGeneration
+      expectedConnectGeneration == nil || connectGeneration == expectedConnectGeneration
     else {
       socket.close()
       return false
@@ -2318,51 +2877,77 @@ final class RemoteSessionModel: ObservableObject {
     return isActive && activeRun == run
   }
 
-  private func isReconnectGenerationCurrent(_ generation: UInt64) -> Bool {
+  private func isConnectGenerationCurrent(_ generation: UInt64) -> Bool {
     stateLock.lock()
     defer { stateLock.unlock() }
-    return reconnectGeneration == generation
+    return connectGeneration == generation
   }
 
   private func publishPeers(
-    _ peers: [DiscoveredPeer], run: Int, newlyObservedPeerKey: Data? = nil
+    _ peers: [DiscoveredPeer], run: Int
   ) {
     DispatchQueue.main.async { [weak self] in
       guard let self, self.isRunActive(run) else { return }
-      self.peers = peers.sorted {
-        $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
-      }
-      if self.reconnecting, !self.connecting, let last = self.lastPeer,
-        let newlyObservedPeerKey,
-        newlyObservedPeerKey == last.key,
-        let matching = peers.first(where: { $0.key == last.key && $0.ready && $0.versionMatches })
-      {
-        self.connect(to: matching)
-      }
+      self.peers = Self.orderedPeers(peers)
     }
   }
 
   private func publishConnected(
     name: String, run: Int, socket: SocketTransport,
-    expectedReconnectGeneration: UInt64? = nil
+    expectedConnectGeneration: UInt64? = nil, interfaceName: String? = nil
   ) {
     DispatchQueue.main.async {
       self.stateLock.lock()
       let isCurrent = self.isActive && self.activeRun == run
         && self.socketTransport === socket
-        && (expectedReconnectGeneration == nil
-          || self.reconnectGeneration == expectedReconnectGeneration)
+        && (expectedConnectGeneration == nil
+          || self.connectGeneration == expectedConnectGeneration)
       self.stateLock.unlock()
       guard isCurrent else { return }
       self.resetStatistics()
       self.connecting = false
       self.connected = true
-      self.reconnecting = false
-      self.reconnectAttempt = 0
-      self.reconnectWorkItem?.cancel()
-      self.reconnectWorkItem = nil
       self.remoteName = name
-      self.status = "接続中"
+      self.explorationMessage = nil
+      if let interfaceName {
+        let kind = self.interfaceKind(for: interfaceName)
+        let label = kind.map { "\(interfaceName) — \($0.title)" } ?? interfaceName
+        if kind?.isLAN == true {
+          self.status = "接続中（\(label)）。LAN 経由のため速度が落ちます。圧縮は lz4 を推奨"
+        } else if self.interfaceModeSnapshot().configuredName.lowercased()
+          == NetworkInterfaceSelection.automaticName,
+          kind == .usb
+        {
+          self.status = "接続中（\(label)。USB 接続のため速度が落ちることがあります）"
+        } else {
+          self.status = "接続中（\(label)）"
+        }
+        if self.settings.role == .secondary {
+          self.adoptSecondaryConnectionInterface(interfaceName)
+        }
+      } else {
+        self.status = "接続中"
+      }
+    }
+  }
+
+  func returnToPeerList(error: Error?, userInitiated: Bool) {
+    connected = false
+    connecting = false
+    displayTransitioning = false
+    remoteName = ""
+    importantNotice = nil
+    availableDisplays = []
+    selectedDisplay = nil
+    receivedStream = nil
+    surfacePresenter.clear()
+    resetStatistics()
+    if userInitiated {
+      status = "切断されました"
+    } else if let error {
+      status = "切断されました: \(error.localizedDescription)"
+    } else {
+      status = "切断されました"
     }
   }
 
@@ -2392,24 +2977,6 @@ final class RemoteSessionModel: ObservableObject {
         self.socketTransport = nil
       }
       let sender = isCurrentSocket ? self.captureSender : nil
-      let wasEstablished = isCurrentSocket && self.connected
-      let reconnectReason: ReconnectPolicy.Reason
-      if intentional {
-        reconnectReason = .userDisconnect
-      } else if Self.isPeerRequestedDisconnect(error) {
-        reconnectReason = .peerBye
-      } else if let remoteError = error as? RemoteError, remoteError == .versionMismatch {
-        reconnectReason = .versionMismatch
-      } else if let remoteError = error as? RemoteError, remoteError == .authenticationFailed {
-        reconnectReason = .pairingRejected
-      } else {
-        reconnectReason = .unexpected
-      }
-      let shouldReconnect = self.settings.role == .main
-        && ReconnectPolicy.shouldReconnect(
-          reason: reconnectReason,
-          wasEstablished: wasEstablished)
-      if shouldReconnect { self.lastPeer = self.lastPeer ?? self.peers.first(where: { $0.name == self.remoteName }) }
       if isCurrentSocket { self.captureSender = nil }
       let display: VirtualDisplay?
       if isCurrentSocket, self.virtualDisplayRun == run,
@@ -2431,20 +2998,7 @@ final class RemoteSessionModel: ObservableObject {
       self.inputReplayer.suspend(timestamp: DispatchTime.now().uptimeNanoseconds)
       self.resetInputQueue()
       display?.destroy()
-      self.connected = false
-      self.connecting = false
-      self.reconnecting = shouldReconnect
-      self.displayTransitioning = false
-      self.remoteName = ""
-      self.availableDisplays = []
-      self.selectedDisplay = nil
-      if !shouldReconnect {
-        self.surfacePresenter.clear()
-        self.receivedStream = nil
-      }
-      self.resetStatistics()
-      self.status = shouldReconnect ? "再接続中…" : "切断されました: \(error.localizedDescription)"
-      if shouldReconnect { self.scheduleReconnectAttempt() }
+      self.returnToPeerList(error: error, userInitiated: intentional)
     }
   }
 

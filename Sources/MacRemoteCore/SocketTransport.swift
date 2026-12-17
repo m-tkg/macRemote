@@ -42,6 +42,8 @@ public final class SocketTransport {
     }
   }
 
+  var descriptorFlags: Int32 { fcntl(descriptor, F_GETFL) }
+
   deinit {
     close()
     Darwin.close(descriptor)
@@ -191,7 +193,8 @@ public final class SocketTransport {
 
   /// Opens a bound TCP connection to an IPv4 peer.
   public static func connect(
-    host: String, port: UInt16, interface: LinkInterface
+    host: String, port: UInt16, interface: LinkInterface,
+    timeout: TimeInterval = 3
   ) throws -> SocketTransport {
     let fd = socket(AF_INET, SOCK_STREAM, 0)
     guard fd >= 0 else {
@@ -207,18 +210,54 @@ public final class SocketTransport {
       guard inet_pton(AF_INET, host, &address.sin_addr) == 1 else {
         throw RemoteError.invalidBeacon
       }
+      let originalFlags = fcntl(fd, F_GETFL)
+      guard originalFlags >= 0, fcntl(fd, F_SETFL, originalFlags | O_NONBLOCK) == 0 else {
+        throw socketError()
+      }
       let result = withUnsafePointer(to: &address) {
         $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
           Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
         }
       }
-      guard result == 0 else {
-        throw socketError()
+      if result != 0 {
+        let connectError = errno
+        guard connectError == EINPROGRESS || connectError == EWOULDBLOCK || connectError == EINTR
+        else { throw socketError(connectError) }
+        try waitForConnect(fd: fd, timeout: timeout)
       }
+      guard fcntl(fd, F_SETFL, originalFlags & ~O_NONBLOCK) == 0 else { throw socketError() }
       return transport
     } catch {
       transport.close()
       throw error
+    }
+  }
+
+  static func waitForConnect(
+    fd: Int32, timeout: TimeInterval
+  ) throws {
+    let deadline = ProcessInfo.processInfo.systemUptime + max(0, timeout)
+    while true {
+      let remaining = deadline - ProcessInfo.processInfo.systemUptime
+      guard remaining > 0 else { throw socketError(ETIMEDOUT) }
+      var descriptors = [pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)]
+      let milliseconds = Int32(min(Double(Int32.max), max(1, ceil(remaining * 1000))))
+      let result = Darwin.poll(&descriptors, nfds_t(descriptors.count), milliseconds)
+      if result == 0 { throw socketError(ETIMEDOUT) }
+      if result < 0 {
+        if errno == EINTR { continue }
+        throw socketError()
+      }
+      let events = descriptors[0].revents
+      if events & Int16(POLLERR | POLLHUP | POLLNVAL | POLLOUT) == 0 { continue }
+      var socketErrorCode: Int32 = 0
+      var length = socklen_t(MemoryLayout<Int32>.size)
+      guard getsockopt(fd, SOL_SOCKET, SO_ERROR, &socketErrorCode, &length) == 0 else {
+        throw socketError()
+      }
+      if socketErrorCode != 0 { throw socketError(socketErrorCode) }
+      if events & Int16(POLLERR | POLLHUP | POLLNVAL) != 0 { throw socketError(ECONNABORTED) }
+      return
     }
   }
 }

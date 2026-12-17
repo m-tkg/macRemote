@@ -48,6 +48,7 @@ public struct ProbeArguments {
         domain: "mrprobe", code: 2,
         userInfo: [NSLocalizedDescriptionKey: "--interface には有効な NAME が必要です"])
     }
-    return name
+    return name.lowercased() == NetworkInterfaceSelection.automaticName
+      ? NetworkInterfaceSelection.automaticName : name
   }
 }

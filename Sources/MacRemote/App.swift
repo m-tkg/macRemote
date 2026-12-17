@@ -1,5 +1,6 @@
 import Darwin
 import AppKit
+import Combine
 import Foundation
 import MacRemoteCore
 import SwiftUI
@@ -251,15 +252,16 @@ private struct MenuBarContents: View {
               appDelegate.showMainWindow()
               model.connect(to: peer)
             }
-              .disabled(model.connected || model.connecting || !peer.ready || !peer.versionMatches)
+              .disabled(model.connected || model.connecting || model.isExploring
+                || !peer.ready || !peer.versionMatches)
           }
         }
-        .disabled(model.connected || model.connecting)
+        .disabled(model.connected || model.connecting || model.isExploring)
       }
     }
-    if model.connected || model.connecting || model.reconnecting {
+    if model.connected || model.connecting {
       Button("切断") { model.disconnect() }
-        .disabled(!model.connected && !model.connecting && !model.reconnecting)
+        .disabled(!model.connected && !model.connecting)
     }
     Divider()
     Button("終了") { NSApp.terminate(nil) }
@@ -384,7 +386,7 @@ private struct MainWindow: View {
         Divider()
       }
       Group {
-        if model.settings.role == .main, model.connected || model.reconnecting {
+        if model.settings.role == .main, model.connected {
           RemoteDisplay(model: model, isFullScreen: isFullScreen)
         } else if model.settings.role == .main {
           PeerList(model: model)
@@ -489,10 +491,35 @@ private struct SettingsPanel: View {
 
         VStack(alignment: .leading, spacing: 8) {
           Text("インターフェース")
-          TextField("bridge0", text: $settings.interfaceName)
-            .textFieldStyle(.roundedBorder)
-            .frame(width: 130)
-            .onSubmit { model.restart(settings: settings.snapshot) }
+          HStack(spacing: 8) {
+            Picker("インターフェース", selection: Binding(
+              get: { settings.interfaceName },
+              set: { value in
+                guard settings.interfaceName != value else { return }
+                settings.interfaceName = value
+                model.restart(settings: settings.snapshot)
+              })) {
+              Text("自動（ケーブル）")
+                .tag(NetworkInterfaceSelection.automaticName)
+              ForEach(model.interfaceOptions) { option in
+                Text(option.title).tag(option.name)
+              }
+            }
+            .labelsHidden()
+            .frame(width: 290)
+            .disabled(model.connected || model.connecting || model.isExploring)
+
+            Button(model.isExploring
+              ? "探索中…（残り \(model.explorationSecondsRemaining ?? 0) 秒）／中止"
+              : "探索") {
+              if model.isExploring { model.cancelExploration() }
+              else { model.startExploration() }
+            }
+            .disabled(!model.isExploring && (model.connected || model.connecting))
+          }
+          if let message = model.explorationMessage {
+            Text(message).font(.caption).foregroundStyle(.secondary)
+          }
         }
 
         VStack(alignment: .leading, spacing: 8) {
@@ -536,6 +563,11 @@ private struct SettingsPanel: View {
               .foregroundStyle(.secondary)
               .fixedSize(horizontal: false, vertical: true)
               .frame(maxWidth: 220, alignment: .leading)
+            Text("許可したのに反映されない場合は、MacRemote を終了して起動し直してください")
+              .font(.caption)
+              .foregroundStyle(.secondary)
+              .fixedSize(horizontal: false, vertical: true)
+              .frame(maxWidth: 220, alignment: .leading)
           }
         }
         Spacer(minLength: 0)
@@ -543,6 +575,13 @@ private struct SettingsPanel: View {
     }
     .padding(16)
     .background(.bar)
+    .onAppear {
+      model.onInterfaceSelection = { name in settings.interfaceName = name }
+      model.refreshInterfaceOptions(savedName: settings.interfaceName)
+    }
+    .onReceive(Timer.publish(every: 3, on: .main, in: .common).autoconnect()) { _ in
+      model.refreshInterfaceOptions()
+    }
   }
 }
 
@@ -565,11 +604,10 @@ private struct PeerList: View {
         List(model.peers) { peer in
           HStack {
             VStack(alignment: .leading, spacing: 4) {
-              Text(peer.name).font(.headline)
+              Text("\(peer.name) — \(peer.interfaceName) \(model.interfaceKindTitle(for: peer.interfaceName) ?? "")")
+                .font(.headline)
               Text(
-                peer.versionMatches
-                  ? "\(peer.address) • \(peer.interfaceName)"
-                  : "\(peer.address) • バージョン不一致"
+                peer.versionMatches ? peer.address : "\(peer.address) • バージョン不一致"
               )
               .font(.caption)
               .foregroundStyle(.secondary)
@@ -578,7 +616,7 @@ private struct PeerList: View {
             Button("接続") {
               model.connect(to: peer)
             }
-            .disabled(model.connecting || !peer.ready || !peer.versionMatches)
+            .disabled(model.connecting || model.isExploring || !peer.ready || !peer.versionMatches)
           }
           .padding(.vertical, 4)
         }
@@ -636,16 +674,6 @@ private struct RemoteDisplay: View {
       if model.overlayVisible {
         StatusOverlay(model: model)
           .padding(10)
-      }
-      if model.reconnecting {
-        VStack(spacing: 10) {
-          Text("再接続中…").font(.headline).foregroundStyle(.white)
-          Button("やめる") { model.cancelReconnect() }
-            .buttonStyle(.borderedProminent)
-        }
-        .padding(14)
-        .background(.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 9))
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
       }
       if let notice = model.importantNotice {
         VStack {

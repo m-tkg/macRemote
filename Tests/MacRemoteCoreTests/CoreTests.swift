@@ -1,6 +1,7 @@
 import Compression
 import CryptoKit
 import Darwin
+import SystemConfiguration
 import XCTest
 
 @testable import MacRemoteCore
@@ -338,7 +339,7 @@ final class CoreTests: MemoryStoreTestCase {
       .selectDisplay(.virtual))
   }
 
-  func testDisplayListSelectionAndStreamStartLoopbackInitialAndReconnect() throws {
+  func testDisplayListSelectionAndStreamStartLoopbackInitialAndSubsequent() throws {
     let list = try DisplayList(displays: [
       DisplayDescriptor(id: 1, pixelWidth: 1920, pixelHeight: 1080, isMain: true, name: "Built-in"),
       DisplayDescriptor(id: 2, pixelWidth: 1280, pixelHeight: 720, isMain: false, name: "External"),
@@ -504,7 +505,7 @@ final class CoreTests: MemoryStoreTestCase {
     }
   }
 
-  func testHeartbeatReconnectAndRollingLatencyPolicies() throws {
+  func testHeartbeatAndRollingLatencyPolicies() throws {
     var now: UInt64 = 0
     var heartbeat = HeartbeatTracker { now }
     XCTAssertFalse(heartbeat.isTimedOut())
@@ -519,17 +520,6 @@ final class CoreTests: MemoryStoreTestCase {
     XCTAssertFalse(heartbeat.isTimedOut())
     now = 6_000_000_000
     XCTAssertTrue(heartbeat.isTimedOut())
-
-    for reason: ReconnectPolicy.Reason in [
-      .userDisconnect, .peerBye, .pairingRejected, .versionMismatch,
-    ] {
-      XCTAssertFalse(ReconnectPolicy.shouldReconnect(reason: reason, wasEstablished: true))
-    }
-    XCTAssertTrue(
-      ReconnectPolicy.shouldReconnect(reason: .unexpected, wasEstablished: true))
-    XCTAssertFalse(
-      ReconnectPolicy.shouldReconnect(reason: .unexpected, wasEstablished: false))
-    XCTAssertEqual((0..<5).map(ReconnectPolicy.delay(attempt:)), [0.5, 1, 2, 2, 2])
 
     var latency = RollingLatency(capacity: 50)
     for value in 1...60 { latency.append(UInt64(value)) }
@@ -1394,7 +1384,279 @@ final class CoreTests: MemoryStoreTestCase {
     XCTAssertThrowsError(try ProbeArguments.parse(["main", "--interface", "  \t"]))
     XCTAssertThrowsError(try ProbeArguments.parse(["main", "--interface", "-en5"]))
     XCTAssertEqual(try ProbeArguments.parse(["main", "--interface=en5"]).interfaceName, "en5")
+    XCTAssertEqual(try ProbeArguments.parse(["main", "--interface", "auto"]).interfaceName, "auto")
+    XCTAssertEqual(try ProbeArguments.parse(["main", "--interface=AUTO"]).interfaceName, "auto")
     XCTAssertThrowsError(try ProbeArguments.parse(["main", "--interface="]))
+  }
+
+  func testAutomaticInterfaceSelectionPrefersBridgeAndFiltersUnsafeLinks() {
+    func candidate(
+      _ name: String, _ address: String, wired: Bool = true, wireless: Bool = false,
+      up: Bool = true, loopback: Bool = false, defaultRoute: Bool = false
+    ) -> NetworkInterfaceCandidate {
+      NetworkInterfaceCandidate(
+        name: name, ipv4Addresses: [address], isUp: up, isLoopback: loopback,
+        isWired: wired, isWireless: wireless, hasDefaultRoute: defaultRoute)
+    }
+    let bridge = candidate("bridge0", "192.0.2.1", wired: false, defaultRoute: true)
+    let candidates = [
+      candidate("en0", "169.254.3.1", wired: true, wireless: true),
+      candidate("en7", "169.254.3.2", defaultRoute: true),
+      candidate("lo0", "169.254.3.3", loopback: true),
+      candidate("utun4", "169.254.3.3"),
+      candidate("awdl0", "169.254.3.4"),
+      candidate("llw0", "169.254.3.4"),
+      candidate("ap1", "169.254.3.4"),
+      candidate("anpi1", "169.254.3.4"),
+      candidate("gif0", "169.254.3.4"),
+      candidate("stf0", "169.254.3.4"),
+      candidate("bridge1", "169.254.3.4"),
+      candidate("en8", "10.0.0.2"),
+      candidate("en9", "169.254.3.5"),
+      candidate("en10", "169.254.3.6"),
+      bridge,
+    ]
+    XCTAssertEqual(
+      NetworkInterfaceSelection.select(configuredName: "auto", from: candidates), [bridge])
+    let withoutBridge = NetworkInterfaceSelection.select(
+      configuredName: "auto", from: Array(candidates.dropLast()))
+    XCTAssertEqual(withoutBridge.map(\.name), ["en9", "en10"])
+    XCTAssertEqual(
+      NetworkInterfaceSelection.select(configuredName: "en7", from: candidates).map(\.name),
+      ["en7"])
+    XCTAssertTrue(NetworkInterfaceSelection.isLinkLocalIPv4("169.254.255.255"))
+    XCTAssertFalse(NetworkInterfaceSelection.isLinkLocalIPv4("169.253.1.1"))
+    XCTAssertTrue(
+      NetworkInterfaceSelection.select(configuredName: "auto", from: []).isEmpty)
+  }
+
+  func testInterfaceInventoryMergesLinkLayerAndIPv4RowsAndParsesPrimaryRoute() {
+    let records = [
+      NetworkInterfaceAddressRecord(
+        name: "en8", family: UInt8(AF_LINK), isUp: true, isLoopback: false,
+        linkType: UInt8(IFT_ETHER)),
+      NetworkInterfaceAddressRecord(
+        name: "en8", family: UInt8(AF_INET), ipv4Address: "169.254.22.3",
+        isUp: true, isLoopback: false),
+      NetworkInterfaceAddressRecord(
+        name: "en9", family: UInt8(AF_INET), ipv4Address: "169.254.22.4",
+        isUp: true, isLoopback: false),
+      NetworkInterfaceAddressRecord(
+        name: "no-ipv4", family: UInt8(AF_LINK), isUp: true, isLoopback: false,
+        linkType: UInt8(IFT_ETHER)),
+    ]
+    let candidates = NetworkInterfaceInventory.candidates(
+      records: records, ethernetType: UInt8(IFT_ETHER), defaultRouteNames: ["en8"])
+    XCTAssertEqual(candidates.map(\.name), ["en8", "en9"])
+    XCTAssertTrue(candidates[0].isWired)
+    XCTAssertTrue(candidates[0].hasDefaultRoute)
+    XCTAssertFalse(candidates[1].isWired)
+    XCTAssertEqual(
+      NetworkInterfaceInventory.defaultRouteInterfaceNames(
+        from: ["PrimaryInterface": "en0"] as [String: Any]), ["en0"])
+    XCTAssertTrue(NetworkInterfaceInventory.defaultRouteInterfaceNames(from: nil).isEmpty)
+    XCTAssertTrue(NetworkInterfaceInventory.defaultRouteInterfaceNames(
+      globalIPv4: nil, serviceIPv4Values: [nil, ["InterfaceName": "en3"] as [String: Any]])
+        .isEmpty)
+    XCTAssertEqual(NetworkInterfaceInventory.defaultRouteInterfaceNames(
+      globalIPv4: ["PrimaryInterface": "en0"] as [String: Any],
+      serviceIPv4Values: [
+        ["Router": "169.254.1.1", "InterfaceName": "en7"] as [String: Any],
+        ["Router": "192.0.2.1", "InterfaceName": "en8"] as [String: Any],
+        ["InterfaceName": "en9"] as [String: Any],
+      ]), ["en0", "en7", "en8"])
+  }
+
+  func testDynamicStoreMissingKeyStatusesAreNormalButOtherErrorsFailClosed() {
+    XCTAssertTrue(LinkInterface.isExpectedMissingDynamicStoreKeyList(Int32(kSCStatusNoKey)))
+    XCTAssertTrue(LinkInterface.isExpectedMissingDynamicStoreKeyList(Int32(kSCStatusOK)))
+    XCTAssertFalse(LinkInterface.isExpectedMissingDynamicStoreKeyList(Int32(kSCStatusFailed)))
+  }
+
+  func testAutomaticInterfaceSelectionExcludesVirtualLinksAndUsesOnlyLinkLocalAddress() {
+    let downBridge = NetworkInterfaceCandidate(
+      name: "bridge0", ipv4Addresses: ["192.0.2.2"], isUp: false, isWired: true)
+    let mixed = NetworkInterfaceCandidate(
+      name: "en7", ipv4Addresses: ["192.0.2.10", "169.254.4.8"], isUp: true, isWired: true)
+    let virtuals = ["vmenet0", "vmnet1", "vnic0", "ipsec0", "feth2", "tap0", "tun0",
+                    "vlan3", "vboxnet0", "pktap0", "iptap0"].map {
+      NetworkInterfaceCandidate(
+        name: $0, ipv4Addresses: ["169.254.4.9"], isUp: true, isWired: true)
+    }
+    let selected = NetworkInterfaceSelection.select(
+      configuredName: "auto", from: [downBridge, mixed] + virtuals)
+    XCTAssertEqual(selected.map(\.name), ["en7"])
+    XCTAssertEqual(
+      NetworkInterfaceSelection.preferredIPv4Address(for: mixed, configuredName: "AUTO"),
+      "169.254.4.8")
+    XCTAssertNil(
+      NetworkInterfaceSelection.preferredIPv4Address(for: mixed, configuredName: "en7"))
+  }
+
+  func testInterfacePickerOptionsClassifyPhysicalInterfacesAndRetainMissingSelection() {
+    let candidates = [
+      NetworkInterfaceCandidate(
+        name: "en0", ipv4Addresses: ["192.0.2.45"], isUp: true, isWired: true,
+        isWireless: true, kind: .wifi),
+      NetworkInterfaceCandidate(
+        name: "bridge0", ipv4Addresses: ["169.254.1.2"], isUp: true, isWired: true,
+        kind: .thunderboltBridge),
+      NetworkInterfaceCandidate(
+        name: "en8", ipv4Addresses: ["169.254.1.8"], isUp: true, isWired: true,
+        kind: .usb),
+      NetworkInterfaceCandidate(
+        name: "en9", ipv4Addresses: ["10.0.0.9"], isUp: true, isWired: true,
+        kind: .wiredLAN),
+      NetworkInterfaceCandidate(
+        name: "lo0", ipv4Addresses: ["127.0.0.1"], isUp: true, isLoopback: true,
+        isWired: true),
+      NetworkInterfaceCandidate(
+        name: "utun4", ipv4Addresses: ["10.8.0.4"], isUp: true, isWired: true),
+      NetworkInterfaceCandidate(
+        name: "awdl0", ipv4Addresses: ["169.254.1.4"], isUp: true, isWired: true),
+      NetworkInterfaceCandidate(
+        name: "llw0", ipv4Addresses: ["169.254.1.5"], isUp: true, isWired: true),
+      NetworkInterfaceCandidate(
+        name: "en10", ipv4Addresses: [], isUp: true, isWired: true,
+        kind: .wiredLAN),
+    ]
+    let options = NetworkInterfaceSelection.options(from: candidates, savedName: "en99")
+    XCTAssertEqual(options.map(\.name), ["bridge0", "en0", "en8", "en9", "en99"])
+    XCTAssertEqual(options.first(where: { $0.name == "en0" })?.title,
+                   "en0 — Wi-Fi (192.0.2.45)")
+    XCTAssertEqual(options.first(where: { $0.name == "bridge0" })?.title,
+                   "bridge0 — Thunderbolt Bridge (169.254.1.2)")
+    XCTAssertEqual(options.first(where: { $0.name == "en8" })?.title,
+                   "en8 — USB 接続 (169.254.1.8)")
+    XCTAssertEqual(options.last?.title, "en99（見つかりません）")
+    XCTAssertEqual(
+      NetworkInterfaceSelection.options(from: candidates, savedName: "AUTO")
+        .filter { $0.name.lowercased() == "auto" }.count, 0)
+    let duplicateSaved = NetworkInterfaceSelection.options(from: candidates, savedName: "en0")
+    XCTAssertEqual(duplicateSaved.filter { $0.name == "en0" }.count, 1)
+    XCTAssertEqual(
+      NetworkInterfaceSelection.activeInterfaces(
+        configuredName: "auto", exploring: true, from: candidates).map(\.name),
+      ["bridge0", "en0", "en8", "en9"])
+    XCTAssertEqual(
+      NetworkInterfaceSelection.activeInterfaces(
+        configuredName: "en8", exploring: false, from: candidates).map(\.name), ["en8"])
+  }
+
+  func testInterfaceExplorationFoundPriorityTimeoutAndCancellation() {
+    var now: UInt64 = 0
+    var exploration = InterfaceExplorationState(clock: { now })
+    exploration.start(originalSelection: "auto")
+    XCTAssertEqual(exploration.update(), .exploring(secondsRemaining: 60))
+    exploration.recordFound(interfaceName: "en0", kind: .wifi)
+    exploration.recordFound(interfaceName: "en9", kind: .wiredLAN)
+    exploration.recordFound(interfaceName: "en8", kind: .usb)
+    exploration.recordFound(interfaceName: "bridge0", kind: .thunderboltBridge)
+    XCTAssertEqual(exploration.finishFound(), "bridge0")
+    XCTAssertFalse(exploration.isActive)
+
+    exploration.start(originalSelection: "en0")
+    now = 59_000_000_000
+    XCTAssertEqual(exploration.update(), .exploring(secondsRemaining: 1))
+    exploration.recordFound(interfaceName: "en9", kind: .wiredLAN)
+    now = 60_000_000_000
+    XCTAssertEqual(exploration.update(), .found(interfaceName: "en9"))
+    XCTAssertFalse(exploration.isActive)
+
+    exploration.start(originalSelection: "en8")
+    XCTAssertEqual(exploration.cancel(), "en8")
+    XCTAssertFalse(exploration.isActive)
+  }
+
+  func testConnectWaitTimesOut() throws {
+    var descriptors: [Int32] = [0, 0]
+    XCTAssertEqual(pipe(&descriptors), 0)
+    defer { Darwin.close(descriptors[0]); Darwin.close(descriptors[1]) }
+    let start = ProcessInfo.processInfo.systemUptime
+    XCTAssertThrowsError(try SocketTransport.waitForConnect(
+      fd: descriptors[0], timeout: 0.05)) { error in
+      XCTAssertEqual((error as NSError).code, Int(ETIMEDOUT))
+    }
+    XCTAssertLessThan(ProcessInfo.processInfo.systemUptime - start, 0.5)
+  }
+
+  func testTCPListenerPollFailureDoesNotRetryHupOrError() {
+    XCTAssertEqual(TCPListener.pollFailureCode(revents: Int16(POLLHUP), socketError: 0), EIO)
+    XCTAssertEqual(TCPListener.pollFailureCode(revents: Int16(POLLERR), socketError: ECONNRESET), ECONNRESET)
+    XCTAssertEqual(TCPListener.pollFailureCode(revents: Int16(POLLNVAL), socketError: 0), EBADF)
+  }
+
+  func testTCPListenerTimeoutAndCloseWakePendingAccept() throws {
+    let interface = LinkInterface(name: "lo0")
+    try interface.validate()
+    let port = try unusedTCPPort()
+    let listener = try TCPListener(interface: interface, port: port)
+    let start = ProcessInfo.processInfo.systemUptime
+    XCTAssertNil(try listener.accept(timeout: 0.05))
+    XCTAssertLessThan(ProcessInfo.processInfo.systemUptime - start, 0.5)
+
+    let accepted = expectation(description: "pending accept woke on close")
+    DispatchQueue.global().async {
+      do { _ = try listener.accept() } catch { }
+      accepted.fulfill()
+    }
+    let closeStart = ProcessInfo.processInfo.systemUptime
+    listener.close()
+    wait(for: [accepted], timeout: 0.5)
+    XCTAssertLessThan(ProcessInfo.processInfo.systemUptime - closeStart, 0.5)
+
+    let connectionPort = try unusedTCPPort()
+    let connectionListener = try TCPListener(interface: interface, port: connectionPort)
+    let exchange = expectation(description: "accepted connection survives listener close")
+    DispatchQueue.global().async {
+      do {
+        let established = try connectionListener.accept()
+        connectionListener.close()
+        XCTAssertEqual(try established.receiveExactly(4), Data("live".utf8))
+        established.close()
+      } catch {
+        XCTFail("\(error)")
+      }
+      exchange.fulfill()
+    }
+    let client = try SocketTransport.connect(
+      host: "127.0.0.1", port: connectionPort,
+      interface: interface)
+    try client.sendAll(Data("live".utf8))
+    wait(for: [exchange], timeout: 2)
+    client.close()
+  }
+
+  func testBeaconListenerCloseImmediatelyWakesPendingReceive() throws {
+    let listener = try BeaconListener(interface: LinkInterface(name: "lo0"), port: unusedUDPPort())
+    let finished = expectation(description: "pending receive woke on close")
+    DispatchQueue.global().async {
+      defer { finished.fulfill() }
+      XCTAssertNil(try? listener.receiveDatagram(timeout: 10))
+    }
+    Thread.sleep(forTimeInterval: 0.05)
+    let start = ProcessInfo.processInfo.systemUptime
+    listener.close()
+    wait(for: [finished], timeout: 0.5)
+    XCTAssertLessThan(ProcessInfo.processInfo.systemUptime - start, 0.5)
+  }
+
+  func testSocketTransportConnectRestoresBlockingMode() throws {
+    let interface = LinkInterface(name: "lo0")
+    try interface.validate()
+    let port = try unusedTCPPort()
+    let listener = try TCPListener(interface: interface, port: port)
+    defer { listener.close() }
+    let accepted = expectation(description: "loopback connect accepted")
+    DispatchQueue.global().async {
+      do { _ = try listener.accept(timeout: 2) } catch { }
+      accepted.fulfill()
+    }
+    let client = try SocketTransport.connect(host: "127.0.0.1", port: port, interface: interface)
+    defer { client.close() }
+    XCTAssertGreaterThanOrEqual(client.descriptorFlags, 0)
+    XCTAssertEqual(client.descriptorFlags & O_NONBLOCK, 0)
+    wait(for: [accepted], timeout: 2)
   }
 
   func testLinkInterfaceReportsMissingInterfaceName() {
@@ -1526,6 +1788,8 @@ final class CoreTests: MemoryStoreTestCase {
       interface.accepts(sourceInterfaceIndex: interface.index &+ 1, sourceAddress: loopback))
     XCTAssertFalse(
       interface.accepts(sourceInterfaceIndex: interface.index, sourceAddress: external))
+    XCTAssertNil(LinkInterface(
+      name: "lo0", preferredIPv4Address: "192.0.2.10").ipv4Address())
   }
 
   func testLinkInterfaceParsesTruncatedIPv4NetmasksAndSubnets() throws {
@@ -1627,6 +1891,38 @@ final class CoreTests: MemoryStoreTestCase {
     XCTAssertEqual(sent, data.count)
     let datagram = try XCTUnwrap(listener.receiveDatagram(timeout: 1))
     XCTAssertEqual(datagram.interfaceIndex, interface.index)
+  }
+
+  func testBeaconListenerKeepsOneReceiveSocketAcrossCandidateChanges() throws {
+    let interface = LinkInterface(name: "lo0")
+    try interface.validate()
+    let port = try unusedUDPPort()
+    let listener = try BeaconListener(interfaces: [], port: port)
+    defer { listener.close() }
+    listener.updateInterfaces([interface])
+    let beacon = try Discovery.beaconData(
+      role: "secondary", name: "Loopback", key: Data(repeating: 0x2a, count: 32))
+    let sender = socket(AF_INET, SOCK_DGRAM, 0)
+    XCTAssertGreaterThanOrEqual(sender, 0)
+    defer { Darwin.close(sender) }
+    var destination = sockaddr_in()
+    destination.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    destination.sin_family = sa_family_t(AF_INET)
+    destination.sin_port = port.bigEndian
+    destination.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+    let sent = beacon.withUnsafeBytes { bytes in
+      withUnsafePointer(to: &destination) { pointer in
+        pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+          sendto(sender, bytes.baseAddress, bytes.count, 0, $0,
+                 socklen_t(MemoryLayout<sockaddr_in>.size))
+        }
+      }
+    }
+    XCTAssertEqual(sent, beacon.count)
+    let datagram = try XCTUnwrap(listener.receiveDatagram(timeout: 1))
+    XCTAssertEqual(datagram.interfaceIndex, interface.index)
+    XCTAssertEqual(BeaconListener.matchingInterfaceName(datagram, among: [interface]), "lo0")
+    XCTAssertNil(BeaconListener.matchingInterfaceName(datagram, among: []))
   }
 
   func testHKDFKnownInputMatchesManualExpansion() throws {

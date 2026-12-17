@@ -25,28 +25,6 @@ public struct HeartbeatTracker {
   }
 }
 
-public enum ReconnectPolicy {
-  public enum Reason: Equatable {
-    case unexpected
-    case userDisconnect
-    case peerBye
-    case pairingRejected
-    case versionMismatch
-  }
-  public static func shouldReconnect(reason: Reason, wasEstablished: Bool) -> Bool {
-    reason == .unexpected && wasEstablished
-  }
-
-  /// First retry at 0.5s, then 1s, 2s, and every 2s thereafter.
-  public static func delay(attempt: Int) -> TimeInterval {
-    switch max(0, attempt) {
-    case 0: return 0.5
-    case 1: return 1
-    default: return 2
-    }
-  }
-}
-
 public struct RollingLatency {
   private let capacity: Int
   private var samples: [UInt64] = []

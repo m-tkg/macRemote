@@ -224,9 +224,9 @@ private func runSecondaryConnection(
   }
 }
 
-private func runSecondary(interface: LinkInterface) throws {
+private func runSecondary(interfaces: [LinkInterface]) throws {
   let identity = try loadIdentity()
-  let listener = try TCPListener(interface: interface)
+  let listeners = try interfaces.map { (interface: $0, listener: try TCPListener(interface: $0)) }
   let peerNames = PeerNameCache()
   let beaconQueue = DispatchQueue(label: "mrprobe.secondary.beacon")
   let beaconTimer = DispatchSource.makeTimerSource(queue: beaconQueue)
@@ -240,12 +240,12 @@ private func runSecondary(interface: LinkInterface) throws {
     else {
       return
     }
-    try? Discovery.broadcast(data, interface: interface)
+    for interface in interfaces { try? Discovery.broadcast(data, interface: interface) }
   }
   beaconTimer.resume()
   defer { beaconTimer.cancel() }
 
-  let beaconListener = try BeaconListener(interface: interface, ownKey: identity.publicKey)
+  let beaconListener = try BeaconListener(interfaces: interfaces, ownKey: identity.publicKey)
   DispatchQueue.global(qos: .utility).async {
     while true {
       do {
@@ -262,30 +262,32 @@ private func runSecondary(interface: LinkInterface) throws {
     }
   }
 
-  print("secondary 待受中 (\(interface.name), \(Discovery.tcpPort))。Ctrl-C で終了")
+  print("secondary 待受中 (\(interfaces.map(\.name).joined(separator: ", ")), \(Discovery.tcpPort))。Ctrl-C で終了")
   while true {
-    do {
-      let socket = try listener.accept()
+    for (interface, listener) in listeners {
       do {
-        try runSecondaryConnection(
-          socket, identity: identity, peerNames: peerNames, interface: interface)
+        guard let socket = try listener.accept(timeout: 0.15) else { continue }
+        do {
+          try runSecondaryConnection(
+            socket, identity: identity, peerNames: peerNames, interface: interface)
+        } catch {
+          fputs("connection ended: \(error)\n", stderr)
+        }
+        socket.close()
       } catch {
-        fputs("connection ended: \(error)\n", stderr)
+        fputs("accept retry (\(interface.name)): \(error)\n", stderr)
+        Thread.sleep(forTimeInterval: 0.1)
       }
-      socket.close()
-    } catch {
-      fputs("accept retry: \(error)\n", stderr)
-      Thread.sleep(forTimeInterval: 0.1)
     }
   }
 }
 
-private func runMain(interface: LinkInterface, arguments: [String]) throws {
+private func runMain(interfaces: [LinkInterface], arguments: [String]) throws {
   let identity = try loadIdentity()
   let requestedName = arguments.firstIndex(of: "--peer").flatMap { index in
     index + 1 < arguments.count ? arguments[index + 1] : nil
   }
-  print("\(interface.name) で peer を検索中…")
+  print("\(interfaces.map(\.name).joined(separator: ", ")) で peer を検索中…")
 
   let beaconQueue = DispatchQueue(label: "mrprobe.main.beacon")
   let beaconTimer = DispatchSource.makeTimerSource(queue: beaconQueue)
@@ -297,14 +299,21 @@ private func runMain(interface: LinkInterface, arguments: [String]) throws {
     else {
       return
     }
-    try? Discovery.broadcast(data, interface: interface)
+    for interface in interfaces { try? Discovery.broadcast(data, interface: interface) }
   }
   beaconTimer.resume()
-  let peers = try Discovery.receive(interface: interface, timeout: 4, ownKey: identity.publicKey)
+  let listener = try BeaconListener(interfaces: interfaces, ownKey: identity.publicKey)
+  let deadline = ProcessInfo.processInfo.systemUptime + 4
+  var peers: [(Beacon, String, String)] = []
+  while ProcessInfo.processInfo.systemUptime < deadline {
+    let remaining = deadline - ProcessInfo.processInfo.systemUptime
+    if let peer = try listener.receiveNextWithInterface(timeout: remaining) { peers.append(peer) }
+  }
+  listener.close()
   beaconTimer.cancel()
 
   guard
-    let (peer, host) = peers.first(where: {
+    let (peer, host, interfaceName) = peers.first(where: {
       $0.0.role == "secondary" && $0.0.ready
         && (requestedName == nil || $0.0.name == requestedName)
     })
@@ -313,7 +322,7 @@ private func runMain(interface: LinkInterface, arguments: [String]) throws {
       domain: "mrprobe", code: 1,
       userInfo: [
         NSLocalizedDescriptionKey:
-          "相手が見つかりません (使用インターフェース: \(interface.name)。変更するには --interface NAME を指定してください)"
+          "相手が見つかりません (使用インターフェース: \(interfaces.map(\.name).joined(separator: ", "))。変更するには --interface NAME を指定してください)"
       ])
   }
   guard peer.proto == protocolVersion else {
@@ -321,6 +330,9 @@ private func runMain(interface: LinkInterface, arguments: [String]) throws {
   }
 
   guard let expectedPeerKey = Data(base64Encoded: peer.key) else {
+    throw RemoteError.invalidBeacon
+  }
+  guard let interface = interfaces.first(where: { $0.name == interfaceName }) else {
     throw RemoteError.invalidBeacon
   }
   let socket = try SocketTransport.connect(
@@ -374,7 +386,7 @@ private func measureThroughput(_ connection: RecordConnection, mebibytes: Int) t
 
 private func printUsage() {
   fputs(
-    "usage: mrprobe [--interface NAME] secondary | main [--peer NAME] [--throughput 1024] | forget | vdisplay WIDTH HEIGHT SCALE HZ\n",
+    "usage: mrprobe [--interface NAME|auto] secondary | [--interface NAME|auto] main [--peer NAME] [--throughput 1024] | forget | vdisplay WIDTH HEIGHT SCALE HZ\n",
     stderr)
 }
 
@@ -387,13 +399,9 @@ do {
   }
   switch command {
   case "secondary":
-    let interface = LinkInterface(name: parsed.interfaceName)
-    try interface.validate()
-    try runSecondary(interface: interface)
+    try runSecondary(interfaces: resolveProbeInterfaces(parsed.interfaceName))
   case "main":
-    let interface = LinkInterface(name: parsed.interfaceName)
-    try interface.validate()
-    try runMain(interface: interface, arguments: parsed.options)
+    try runMain(interfaces: resolveProbeInterfaces(parsed.interfaceName), arguments: parsed.options)
   case "forget":
     try Pairing.forget(identityStore: identityStore)
     print("ペアリングを削除しました")
@@ -406,4 +414,24 @@ do {
 } catch {
   fputs("mrprobe: \(error)\n", stderr)
   exit(1)
+}
+
+private func resolveProbeInterfaces(_ configuredName: String) throws -> [LinkInterface] {
+  if configuredName.lowercased() == NetworkInterfaceSelection.automaticName {
+    let candidates = NetworkInterfaceSelection.select(
+      configuredName: NetworkInterfaceSelection.automaticName,
+      from: LinkInterface.systemCandidates())
+    guard !candidates.isEmpty else {
+      throw NSError(domain: "mrprobe", code: 1,
+                    userInfo: [NSLocalizedDescriptionKey: NetworkInterfaceSelection.noCableMessage])
+    }
+    return candidates.map { candidate in
+      LinkInterface(name: candidate.name,
+        preferredIPv4Address: NetworkInterfaceSelection.preferredIPv4Address(
+          for: candidate, configuredName: configuredName))
+    }
+  }
+  let interface = LinkInterface(name: configuredName)
+  try interface.validate()
+  return [interface]
 }

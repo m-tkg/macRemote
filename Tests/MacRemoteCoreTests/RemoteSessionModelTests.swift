@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import CoreGraphics
 import Darwin
 import Foundation
@@ -14,7 +15,765 @@ private final class RecordingCGEventPoster: CGEventPosting {
   func post(_ event: CGEvent) { events.append(event) }
 }
 
+private final class StubTCPListener: SessionTCPListener {
+  private let onClose: () -> Void
+  init(onClose: @escaping () -> Void = {}) { self.onClose = onClose }
+  func accept(timeout: TimeInterval) throws -> SocketTransport? {
+    Thread.sleep(forTimeInterval: min(timeout, 0.02))
+    return nil
+  }
+
+  func close() { onClose() }
+}
+
+private final class FailingTCPListener: SessionTCPListener {
+  private let onAccept: () -> Void
+  init(onAccept: @escaping () -> Void) { self.onAccept = onAccept }
+  func accept(timeout: TimeInterval) throws -> SocketTransport? {
+    onAccept()
+    throw NSError(domain: NSPOSIXErrorDomain, code: Int(EMFILE))
+  }
+  func close() {}
+}
+
+private final class StubBeaconListener: SessionBeaconListener {
+  private let condition = NSCondition()
+  private let onUpdate: ([LinkInterface]) -> Void
+  private var pending: [(Beacon, String, String)] = []
+  private var isClosed = false
+  private var interfaceUpdates: [[LinkInterface]] = []
+
+  init(onUpdate: @escaping ([LinkInterface]) -> Void = { _ in }) {
+    self.onUpdate = onUpdate
+  }
+
+  func offer(_ beacon: Beacon, address: String, interfaceName: String) {
+    condition.lock()
+    pending.append((beacon, address, interfaceName))
+    condition.signal()
+    condition.unlock()
+  }
+  func updateInterfaces(_ interfaces: [LinkInterface]) {
+    condition.lock()
+    interfaceUpdates.append(interfaces)
+    condition.signal()
+    condition.unlock()
+    onUpdate(interfaces)
+  }
+  func close() {
+    condition.lock()
+    isClosed = true
+    condition.broadcast()
+    condition.unlock()
+  }
+  func receiveNextWithInterface(timeout: TimeInterval) throws -> (Beacon, String, String)? {
+    condition.lock()
+    defer { condition.unlock() }
+    let deadline = Date(timeIntervalSinceNow: timeout)
+    while pending.isEmpty, !isClosed, condition.wait(until: deadline) {}
+    return pending.isEmpty ? nil : pending.removeFirst()
+  }
+}
+
 final class RemoteSessionModelTests: MemoryStoreTestCase {
+  func testSecondaryOnlySelectsConnectedInterfaceAfterExploration() {
+    XCTAssertNil(RemoteSessionModel.interfaceSelectionAfterSecondaryConnection(
+      wasExploring: false, interfaceName: "en8"))
+    XCTAssertEqual(RemoteSessionModel.interfaceSelectionAfterSecondaryConnection(
+      wasExploring: true, interfaceName: "en8"), "en8")
+    XCTAssertTrue(RemoteSessionModel.canStartExploration(connected: false, connecting: false))
+    XCTAssertFalse(RemoteSessionModel.canStartExploration(connected: true, connecting: false))
+    XCTAssertFalse(RemoteSessionModel.canStartExploration(connected: false, connecting: true))
+  }
+
+  func testSecondaryConnectionUpdatesSelectionOnlyWhenExploring() {
+    let model = RemoteSessionModel(
+      screenPermissionCheck: { false }, inputPostingPermissionCheck: { false },
+      interfaceResolver: { _ in [] }, interfaceCandidateResolver: { [] },
+      allowsTestSessions: true)
+    model.start(settings: SessionSettings(
+      role: .secondary, interfaceName: "auto", compression: .none,
+      maximumInFlight: 1, clipboardSharingEnabled: false))
+    model.adoptSecondaryConnectionInterface("en8")
+    XCTAssertEqual(model.settings.interfaceName, "auto")
+    model.startExploration()
+    model.adoptSecondaryConnectionInterface("en8")
+    XCTAssertEqual(model.settings.interfaceName, "en8")
+    XCTAssertFalse(model.isExploring)
+    model.stop()
+  }
+
+  func testExplorationTimeoutPublishesRetryMessage() {
+    let lock = NSLock()
+    var now: UInt64 = 0
+    let message = expectation(description: "timeout retry instructions")
+    let model = RemoteSessionModel(
+      interfaceCandidateResolver: { [] },
+      explorationClock: {
+        lock.lock(); defer { lock.unlock() }
+        return now
+      }, allowsTestSessions: true)
+    let subscription = model.$explorationMessage
+      .compactMap { $0 }
+      .sink { value in
+        if value == "相手が見つかりませんでした。両方の Mac で『探索』を押してください" {
+          message.fulfill()
+        }
+      }
+    model.startExploration()
+    lock.lock(); now = 60_000_000_000; lock.unlock()
+    wait(for: [message], timeout: 3)
+    XCTAssertFalse(model.isExploring)
+    withExtendedLifetime(subscription) {}
+  }
+
+  func testAutomaticConnectionRequiresCurrentCandidateAndLinkLocalEndpoint() {
+    let candidate = LinkInterface(name: "en7", preferredIPv4Address: "169.254.4.8")
+    func peer(address: String, interfaceName: String = "en7") -> DiscoveredPeer {
+      DiscoveredPeer(name: "Primary", address: address, interfaceName: interfaceName,
+                     key: Data(repeating: 1, count: 32), ready: true, proto: protocolVersion)
+    }
+    XCTAssertTrue(RemoteSessionModel.peerIsAllowedForConnection(
+      peer(address: "169.254.4.9"), configuredInterfaceName: "auto", candidates: [candidate]))
+    XCTAssertFalse(RemoteSessionModel.peerIsAllowedForConnection(
+      peer(address: "169.254.4.9", interfaceName: "en8"), configuredInterfaceName: "auto",
+      candidates: [candidate]))
+    XCTAssertFalse(RemoteSessionModel.peerIsAllowedForConnection(
+      peer(address: "192.0.2.9"), configuredInterfaceName: "auto", candidates: [candidate]))
+  }
+
+  func testUnexpectedDisconnectReturnsToPeerListAndManualConnectionCanStart() throws {
+    let identityService = "com.mtkg.macRemote.test.disconnect.identity.\(UUID().uuidString)"
+    let peerService = "com.mtkg.macRemote.test.disconnect.peer.\(UUID().uuidString)"
+    let beaconPort = try unusedPort(type: SOCK_DGRAM)
+    let tcpPort = try unusedPort(type: SOCK_STREAM)
+    let model = RemoteSessionModel(
+      identityService: identityService, peerService: peerService,
+      beaconPort: beaconPort, tcpPort: tcpPort,
+      screenPermissionCheck: { false }, interfaceResolver: { _ in [LinkInterface(name: "lo0")] },
+      identityStore: IdentityStoreProvider.current, allowsTestSessions: true)
+    defer {
+      model.stop()
+      try? IdentityStoreProvider.current.delete(service: identityService)
+      try? IdentityStoreProvider.current.delete(service: peerService)
+    }
+
+    let ready = expectation(description: "Main discovery started")
+    let statusSubscription = model.$status.sink { status in
+      if status.contains("lo0") { ready.fulfill() }
+    }
+    model.start(settings: SessionSettings(
+      role: .main, interfaceName: "lo0", compression: .none,
+      maximumInFlight: 1, clipboardSharingEnabled: false))
+    wait(for: [ready], timeout: 5)
+
+    model.connect(to: DiscoveredPeer(
+      name: "Secondary", address: "127.0.0.1", interfaceName: "lo0",
+      key: Data(repeating: 4, count: 32), ready: true, proto: protocolVersion))
+    XCTAssertTrue(model.connecting)
+    model.disconnect()
+    XCTAssertFalse(model.connected)
+    XCTAssertFalse(model.connecting)
+    XCTAssertFalse(model.displayTransitioning)
+    XCTAssertEqual(model.status, "切断されました")
+
+    let connecting = expectation(description: "manual connection starts")
+    let connectionSubscription = model.$connecting
+      .dropFirst()
+      .filter { $0 }
+      .sink { _ in connecting.fulfill() }
+    model.connect(to: DiscoveredPeer(
+      name: "Secondary", address: "127.0.0.1", interfaceName: "lo0",
+      key: Data(repeating: 3, count: 32), ready: true, proto: protocolVersion))
+    wait(for: [connecting], timeout: 5)
+    withExtendedLifetime(statusSubscription) {}
+    withExtendedLifetime(connectionSubscription) {}
+  }
+
+  func testSecondaryExplorationUsesEveryInterfaceThenReturnsToConfiguredInterface() throws {
+    let candidates = [
+      NetworkInterfaceCandidate(
+        name: "en0", ipv4Addresses: ["192.0.2.45"], isUp: true, isWired: true,
+        isWireless: true, kind: .wifi),
+      NetworkInterfaceCandidate(
+        name: "en8", ipv4Addresses: ["169.254.1.8"], isUp: true, isWired: true,
+        kind: .usb),
+    ]
+    let model = RemoteSessionModel(
+      interfaceResolver: { [LinkInterface(name: $0)] },
+      interfaceCandidateResolver: { candidates }, allowsTestSessions: true)
+    defer { model.stop() }
+
+    model.startExploration()
+    XCTAssertEqual(
+      try model.interfacesForCurrentMode(configuredName: "auto").map(\.name), ["en0", "en8"])
+    model.cancelExploration()
+    XCTAssertFalse(model.isExploring)
+    XCTAssertEqual(
+      try model.interfacesForCurrentMode(configuredName: "en8").map(\.name), ["en8"])
+  }
+
+  func testSecondaryListenerSetExpandsForExplorationAndRestoresAfterCancel() throws {
+    let identityService = "com.mtkg.macRemote.test.explore.identity.\(UUID().uuidString)"
+    let peerService = "com.mtkg.macRemote.test.explore.peer.\(UUID().uuidString)"
+    let beaconPort = try unusedPort(type: SOCK_DGRAM)
+    let tcpPort = try unusedPort(type: SOCK_STREAM)
+    let candidates = [
+      NetworkInterfaceCandidate(
+        name: "en0", ipv4Addresses: ["192.0.2.45"], isUp: true, isWired: true,
+        isWireless: true, kind: .wifi),
+      NetworkInterfaceCandidate(
+        name: "en8", ipv4Addresses: ["169.254.1.8"], isUp: true, isWired: true,
+        kind: .usb),
+    ]
+    let lock = NSLock()
+    var createdNames = Set<String>()
+    var allListenerNamesCreated = false
+    var explorationEnded = false
+    var explorationListenerClosed = false
+    let allListeners = expectation(description: "exploration listeners created for all interfaces")
+    let explorationListenerRemoved = expectation(description: "exploration-only listener closed")
+    let model = RemoteSessionModel(
+      identityService: identityService, peerService: peerService,
+      beaconPort: beaconPort, tcpPort: tcpPort,
+      screenPermissionCheck: { false }, inputPostingPermissionCheck: { false },
+      inputPostingPermissionRequest: { false },
+      interfaceResolver: { [LinkInterface(name: $0)] },
+      interfaceCandidateResolver: { candidates },
+      tcpListenerFactory: { interface, _ in
+        lock.lock()
+        createdNames.insert(interface.name)
+        if createdNames.isSuperset(of: ["en0", "en8"]), !allListenerNamesCreated {
+          allListenerNamesCreated = true
+          allListeners.fulfill()
+        }
+        lock.unlock()
+        return StubTCPListener(onClose: {
+          guard interface.name == "en0" else { return }
+          lock.lock()
+          let shouldFulfill = explorationEnded && !explorationListenerClosed
+          explorationListenerClosed = true
+          lock.unlock()
+          if shouldFulfill { explorationListenerRemoved.fulfill() }
+        })
+      },
+      identityStore: IdentityStoreProvider.current, allowsTestSessions: true)
+    defer {
+      model.stop()
+      try? IdentityStoreProvider.current.delete(service: identityService)
+      try? IdentityStoreProvider.current.delete(service: peerService)
+    }
+
+    model.start(settings: SessionSettings(
+      role: .secondary, interfaceName: "en8", compression: .none,
+      maximumInFlight: 1, clipboardSharingEnabled: false))
+    model.startExploration()
+    wait(for: [allListeners], timeout: 5)
+    lock.lock(); explorationEnded = true; lock.unlock()
+    model.cancelExploration()
+    wait(for: [explorationListenerRemoved], timeout: 5)
+    XCTAssertEqual(model.settings.interfaceName, "en8")
+  }
+
+  func testInterfaceSignatureRebindsCandidatesBeaconAndTCPListenersAfterExploration() throws {
+    let identityService = "com.mtkg.macRemote.test.signature.identity.\(UUID().uuidString)"
+    let peerService = "com.mtkg.macRemote.test.signature.peer.\(UUID().uuidString)"
+    let candidate = NetworkInterfaceCandidate(
+      name: "en8", ipv4Addresses: ["169.254.1.8", "192.0.2.8"], isUp: true,
+      isWired: true, kind: .usb)
+    let lock = NSLock()
+    var beaconPreferences: [String?] = []
+    var tcpPreferences: [String?] = []
+    let initialBeacon = expectation(description: "normal auto beacon binding")
+    let explorationBeacon = expectation(description: "unrestricted exploration beacon binding")
+    let restoredBeacon = expectation(description: "link-local auto beacon binding restored")
+    let initialTCP = expectation(description: "normal auto TCP listener")
+    let explorationTCP = expectation(description: "exploration TCP listener")
+    let restoredTCP = expectation(description: "normal auto TCP listener recreated")
+    let beaconListener = StubBeaconListener(onUpdate: { interfaces in
+      guard interfaces.count == 1 else { return }
+      let address = interfaces[0].preferredIPv4Address
+      lock.lock()
+      beaconPreferences.append(address)
+      let count = beaconPreferences.filter { $0 == address }.count
+      lock.unlock()
+      if address == "169.254.1.8", count == 1 { initialBeacon.fulfill() }
+      if address == nil { explorationBeacon.fulfill() }
+      if address == "169.254.1.8", count == 2 { restoredBeacon.fulfill() }
+    })
+    let model = RemoteSessionModel(
+      identityService: identityService, peerService: peerService,
+      screenPermissionCheck: { false }, inputPostingPermissionCheck: { false },
+      interfaceResolver: { _ in [LinkInterface(name: "en8", kind: .usb)] },
+      interfaceCandidateResolver: { [candidate] },
+      tcpListenerFactory: { interface, _ in
+        let address = interface.preferredIPv4Address
+        lock.lock()
+        tcpPreferences.append(address)
+        let count = tcpPreferences.filter { $0 == address }.count
+        lock.unlock()
+        if address == "169.254.1.8", count == 1 { initialTCP.fulfill() }
+        if address == nil { explorationTCP.fulfill() }
+        if address == "169.254.1.8", count == 2 { restoredTCP.fulfill() }
+        return StubTCPListener()
+      }, beaconListenerFactory: { _, _, _ in beaconListener },
+      beaconBroadcaster: { _, _, _, _ in },
+      identityStore: IdentityStoreProvider.current, allowsTestSessions: true)
+    defer {
+      model.stop()
+      try? IdentityStoreProvider.current.delete(service: identityService)
+      try? IdentityStoreProvider.current.delete(service: peerService)
+    }
+    model.start(settings: SessionSettings(
+      role: .secondary, interfaceName: "auto", compression: .none,
+      maximumInFlight: 1, clipboardSharingEnabled: false))
+    wait(for: [initialBeacon, initialTCP], timeout: 5)
+    XCTAssertEqual(model.activeInterfaceCandidatesSnapshot().first?.preferredIPv4Address,
+                   "169.254.1.8")
+
+    model.startExploration()
+    wait(for: [explorationBeacon, explorationTCP], timeout: 5)
+    model.cancelExploration()
+    wait(for: [restoredBeacon, restoredTCP], timeout: 5)
+    let deadline = Date(timeIntervalSinceNow: 2)
+    while model.activeInterfaceCandidatesSnapshot().first?.preferredIPv4Address != "169.254.1.8",
+      Date() < deadline
+    {
+      Thread.sleep(forTimeInterval: 0.01)
+    }
+    XCTAssertEqual(model.activeInterfaceCandidatesSnapshot().first?.preferredIPv4Address,
+                   "169.254.1.8")
+  }
+
+  func testMultiInterfaceExplorationSelectsPreferredPeerAndRemovesOtherInterface() throws {
+    let identityService = "com.mtkg.macRemote.test.multi-peer.identity.\(UUID().uuidString)"
+    let peerService = "com.mtkg.macRemote.test.multi-peer.peer.\(UUID().uuidString)"
+    let candidates = [
+      NetworkInterfaceCandidate(
+        name: "bridge0", ipv4Addresses: ["169.254.1.1"], isUp: true,
+        isWired: true, kind: .thunderboltBridge),
+      NetworkInterfaceCandidate(
+        name: "en0", ipv4Addresses: ["192.0.2.45"], isUp: true,
+        isWired: true, isWireless: true, kind: .wifi),
+    ]
+    let listener = StubBeaconListener()
+    let model = RemoteSessionModel(
+      identityService: identityService, peerService: peerService,
+      interfaceResolver: { _ in [LinkInterface(name: "bridge0", kind: .thunderboltBridge)] },
+      interfaceCandidateResolver: { candidates },
+      beaconListenerFactory: { _, _, _ in listener },
+      beaconBroadcaster: { _, _, _, _ in },
+      identityStore: IdentityStoreProvider.current, allowsTestSessions: true)
+    defer {
+      model.stop()
+      try? IdentityStoreProvider.current.delete(service: identityService)
+      try? IdentityStoreProvider.current.delete(service: peerService)
+    }
+    model.start(settings: SessionSettings(
+      role: .main, interfaceName: "auto", compression: .none,
+      maximumInFlight: 1, clipboardSharingEnabled: false))
+    model.startExploration()
+    let bothPeersVisible = expectation(description: "same peer observed on both interfaces")
+    var didSeeBothPeers = false
+    let peersToken = model.$peers.sink { peers in
+      let names = Set(peers.filter { $0.key == Data(repeating: 5, count: 32) }
+        .map(\.interfaceName))
+      if names.isSuperset(of: ["bridge0", "en0"]), !didSeeBothPeers {
+        didSeeBothPeers = true
+        bothPeersVisible.fulfill()
+      }
+    }
+    let beacon = Beacon(
+      role: "secondary", name: "Secondary", key: Data(repeating: 5, count: 32), ready: true)
+    listener.offer(beacon, address: "169.254.1.2", interfaceName: "bridge0")
+    listener.offer(beacon, address: "192.0.2.46", interfaceName: "en0")
+    wait(for: [bothPeersVisible], timeout: 5)
+
+    let selected = expectation(description: "preferred interface chosen after settle")
+    var didSelectPreferredInterface = false
+    let selectionToken = model.$settings.sink { settings in
+      if settings.interfaceName == "bridge0" && !model.isExploring
+        && !didSelectPreferredInterface
+      {
+        didSelectPreferredInterface = true
+        selected.fulfill()
+      }
+    }
+    wait(for: [selected], timeout: 5)
+    let onlyPreferredPeer = expectation(description: "nonselected interface peer removed")
+    var didRemoveOtherPeer = false
+    let finalPeersToken = model.$peers.sink { peers in
+      if peers.contains(where: { $0.key == Data(repeating: 5, count: 32) })
+        && peers.filter({ $0.key == Data(repeating: 5, count: 32) })
+          .allSatisfy({ $0.interfaceName == "bridge0" })
+        && !didRemoveOtherPeer
+      {
+        didRemoveOtherPeer = true
+        onlyPreferredPeer.fulfill()
+      }
+    }
+    wait(for: [onlyPreferredPeer], timeout: 5)
+    XCTAssertEqual(model.peers.filter { $0.key == Data(repeating: 5, count: 32) }
+      .map(\.interfaceName), ["bridge0"])
+    withExtendedLifetime(peersToken) {}
+    withExtendedLifetime(selectionToken) {}
+    withExtendedLifetime(finalPeersToken) {}
+  }
+
+  func testBeaconBroadcastContinuesAcrossExplorationStartAndFinish() throws {
+    let candidate = NetworkInterfaceCandidate(
+      name: "en8", ipv4Addresses: ["169.254.1.8"], isUp: true, isWired: true, kind: .usb)
+    let lock = NSLock()
+    var phase = 0
+    var initialSent = false
+    var explorationSent = false
+    var normalSent = false
+    let initialBroadcast = expectation(description: "initial beacon broadcast")
+    let exploringBroadcast = expectation(description: "beacon broadcast during exploration")
+    let normalBroadcast = expectation(description: "beacon broadcast after exploration")
+    let model = RemoteSessionModel(
+      identityService: "com.mtkg.macRemote.test.beacon.identity.\(UUID().uuidString)",
+      peerService: "com.mtkg.macRemote.test.beacon.peer.\(UUID().uuidString)",
+      screenPermissionCheck: { false }, inputPostingPermissionCheck: { false },
+      interfaceResolver: { _ in [LinkInterface(name: "en8", kind: .usb)] },
+      interfaceCandidateResolver: { [candidate] },
+      tcpListenerFactory: { _, _ in StubTCPListener() },
+      beaconBroadcaster: { _, _, _, _ in
+        lock.lock()
+        let currentPhase = phase
+        let shouldFulfill: Bool
+        switch currentPhase {
+        case 0 where !initialSent: initialSent = true; shouldFulfill = true
+        case 1 where !explorationSent: explorationSent = true; shouldFulfill = true
+        case 2 where !normalSent: normalSent = true; shouldFulfill = true
+        default: shouldFulfill = false
+        }
+        lock.unlock()
+        guard shouldFulfill else { return }
+        if currentPhase == 0 { initialBroadcast.fulfill() }
+        if currentPhase == 1 { exploringBroadcast.fulfill() }
+        if currentPhase == 2 { normalBroadcast.fulfill() }
+      },
+      identityStore: IdentityStoreProvider.current, allowsTestSessions: true)
+    defer { model.stop() }
+    model.start(settings: SessionSettings(
+      role: .secondary, interfaceName: "auto", compression: .none,
+      maximumInFlight: 1, clipboardSharingEnabled: false))
+    wait(for: [initialBroadcast], timeout: 5)
+    lock.lock(); phase = 1; lock.unlock()
+    model.startExploration()
+    wait(for: [exploringBroadcast], timeout: 4)
+    lock.lock(); phase = 2; lock.unlock()
+    model.cancelExploration()
+    wait(for: [normalBroadcast], timeout: 4)
+  }
+
+  func testInterfaceCandidatesResolveOffMainAndPublishPickerOptions() {
+    let resolverRanOffMain = expectation(description: "inventory resolver on serial worker queue")
+    let candidate = NetworkInterfaceCandidate(
+      name: "en8", ipv4Addresses: ["169.254.1.8"], isUp: true, isWired: true, kind: .usb)
+    let model = RemoteSessionModel(interfaceCandidateResolver: {
+      if !Thread.isMainThread { resolverRanOffMain.fulfill() }
+      return [candidate]
+    }, allowsTestSessions: true)
+    let optionsPublished = expectation(description: "picker options updated on main")
+    let subscription = model.$interfaceOptions
+      .dropFirst()
+      .filter { $0.contains(where: { $0.name == "en99" }) }
+      .sink { _ in
+        XCTAssertTrue(Thread.isMainThread)
+        optionsPublished.fulfill()
+      }
+    model.refreshInterfaceOptions(savedName: "en99")
+    wait(for: [resolverRanOffMain, optionsPublished], timeout: 3)
+    XCTAssertEqual(model.interfaceOptions.map(\.name), ["en8", "en99"])
+    withExtendedLifetime(subscription) {}
+  }
+
+  func testInterfaceCandidateCacheRefreshesAfterOneSecond() throws {
+    let lock = NSLock()
+    var resolverCalls = 0
+    let candidate = NetworkInterfaceCandidate(
+      name: "en8", ipv4Addresses: ["169.254.1.8"], isUp: true, isWired: true, kind: .usb)
+    let model = RemoteSessionModel(
+      interfaceResolver: { [LinkInterface(name: $0, kind: .usb)] },
+      interfaceCandidateResolver: {
+        lock.lock(); resolverCalls += 1; lock.unlock()
+        return [candidate]
+      }, allowsTestSessions: true)
+    _ = try model.interfacesForCurrentMode(configuredName: "en8")
+    _ = try model.interfacesForCurrentMode(configuredName: "en8")
+    lock.lock(); let immediateCalls = resolverCalls; lock.unlock()
+    XCTAssertEqual(immediateCalls, 1)
+    Thread.sleep(forTimeInterval: 1.05)
+    _ = try model.interfacesForCurrentMode(configuredName: "en8")
+    lock.lock(); let refreshedCalls = resolverCalls; lock.unlock()
+    XCTAssertEqual(refreshedCalls, 2)
+  }
+
+  func testMismatchedVersionPeerIsListedButNotCountedDuringExploration() throws {
+    let identityService = "com.mtkg.macRemote.test.version.identity.\(UUID().uuidString)"
+    let peerService = "com.mtkg.macRemote.test.version.peer.\(UUID().uuidString)"
+    let candidate = NetworkInterfaceCandidate(
+      name: "en0", ipv4Addresses: ["192.0.2.45"], isUp: true,
+      isWired: true, isWireless: true, kind: .wifi)
+    let beaconListener = StubBeaconListener()
+    let model = RemoteSessionModel(
+      identityService: identityService, peerService: peerService,
+      interfaceResolver: { _ in [] },
+      interfaceCandidateResolver: { [candidate] },
+      beaconListenerFactory: { _, _, _ in beaconListener },
+      beaconBroadcaster: { _, _, _, _ in },
+      identityStore: IdentityStoreProvider.current, allowsTestSessions: true)
+    defer {
+      model.stop()
+      try? IdentityStoreProvider.current.delete(service: identityService)
+      try? IdentityStoreProvider.current.delete(service: peerService)
+    }
+    let started = expectation(description: "exploration interface listener started")
+    let statusToken = model.$status.sink { if $0.contains("en0") { started.fulfill() } }
+    model.start(settings: SessionSettings(
+      role: .main, interfaceName: "auto", compression: .none,
+      maximumInFlight: 1, clipboardSharingEnabled: false))
+    model.startExploration()
+    wait(for: [started], timeout: 5)
+
+    let peerKey = Data(repeating: 9, count: 32)
+    let peerListed = expectation(description: "version mismatch remains visible")
+    let peerToken = model.$peers.sink { peers in
+      if peers.contains(where: { $0.key == peerKey && !$0.versionMatches }) {
+        peerListed.fulfill()
+      }
+    }
+    let beacon = Beacon(
+      proto: protocolVersion + 1, role: "secondary", name: "Old Secondary",
+      key: peerKey, ready: true)
+    beaconListener.offer(beacon, address: "192.0.2.99", interfaceName: "en0")
+    wait(for: [peerListed], timeout: 5)
+    let mismatchedPeer = try XCTUnwrap(model.peers.first(where: { $0.key == peerKey }))
+    XCTAssertFalse(mismatchedPeer.versionMatches)
+    XCTAssertTrue(model.isExploring)
+    model.cancelExploration()
+    withExtendedLifetime(statusToken) {}
+    withExtendedLifetime(peerToken) {}
+  }
+
+  func testExplorationCompletionThroughConnectAllowsAnotherSearch() throws {
+    let identityService = "com.mtkg.macRemote.test.explore-connect.identity.\(UUID().uuidString)"
+    let peerService = "com.mtkg.macRemote.test.explore-connect.peer.\(UUID().uuidString)"
+    let tcpPort = try unusedPort(type: SOCK_STREAM)
+    let model = RemoteSessionModel(
+      identityService: identityService, peerService: peerService,
+      tcpPort: tcpPort,
+      screenPermissionCheck: { false },
+      interfaceResolver: { [LinkInterface(name: $0)] },
+      interfaceCandidateResolver: { [] }, beaconBroadcaster: { _, _, _, _ in },
+      identityStore: IdentityStoreProvider.current, allowsTestSessions: true)
+    defer {
+      model.stop()
+      try? IdentityStoreProvider.current.delete(service: identityService)
+      try? IdentityStoreProvider.current.delete(service: peerService)
+    }
+    let ready = expectation(description: "main session ready")
+    let statusToken = model.$status.sink { if $0.contains("lo0") { ready.fulfill() } }
+    model.start(settings: SessionSettings(
+      role: .main, interfaceName: "lo0", compression: .none,
+      maximumInFlight: 1, clipboardSharingEnabled: false))
+    wait(for: [ready], timeout: 5)
+    model.startExploration()
+    XCTAssertTrue(model.isExploring)
+    let returnedToPeerList = expectation(description: "failed local connect returns to peer list")
+    let connectingToken = model.$connecting.dropFirst().filter { !$0 }.sink { _ in
+      returnedToPeerList.fulfill()
+    }
+    model.connect(to: DiscoveredPeer(
+      name: "Secondary", address: "127.0.0.1", interfaceName: "lo0",
+      key: Data(repeating: 7, count: 32), ready: true, proto: protocolVersion))
+    XCTAssertFalse(model.isExploring)
+    wait(for: [returnedToPeerList], timeout: 5)
+    model.startExploration()
+    XCTAssertTrue(model.isExploring)
+    model.cancelExploration()
+    withExtendedLifetime(statusToken) {}
+    withExtendedLifetime(connectingToken) {}
+  }
+
+  func testNoCableAfterExplorationClosesAllExplorationListeners() throws {
+    let identityService = "com.mtkg.macRemote.test.explore-no-cable.identity.\(UUID().uuidString)"
+    let peerService = "com.mtkg.macRemote.test.explore-no-cable.peer.\(UUID().uuidString)"
+    let candidate = NetworkInterfaceCandidate(
+      name: "en0", ipv4Addresses: ["192.0.2.45"], isUp: true,
+      isWired: true, isWireless: true, kind: .wifi)
+    let closed = expectation(description: "Wi-Fi listener closed when auto has no cable")
+    let created = expectation(description: "Wi-Fi exploration listener opened")
+    let model = RemoteSessionModel(
+      identityService: identityService, peerService: peerService,
+      screenPermissionCheck: { false }, inputPostingPermissionCheck: { false },
+      interfaceResolver: { _ in
+        throw NSError(domain: "no-cable", code: 1)
+      }, interfaceCandidateResolver: { [candidate] },
+      tcpListenerFactory: { interface, _ in
+        if interface.name == "en0" { created.fulfill() }
+        return StubTCPListener(onClose: { if interface.name == "en0" { closed.fulfill() } })
+      }, beaconBroadcaster: { _, _, _, _ in },
+      identityStore: IdentityStoreProvider.current, allowsTestSessions: true)
+    defer {
+      model.stop()
+      try? IdentityStoreProvider.current.delete(service: identityService)
+      try? IdentityStoreProvider.current.delete(service: peerService)
+    }
+    model.start(settings: SessionSettings(
+      role: .secondary, interfaceName: "auto", compression: .none,
+      maximumInFlight: 1, clipboardSharingEnabled: false))
+    model.startExploration()
+    wait(for: [created], timeout: 5)
+    model.cancelExploration()
+    wait(for: [closed], timeout: 5)
+  }
+
+  func testRepeatedSecondaryAcceptErrorsAreBackedOff() throws {
+    let candidate = NetworkInterfaceCandidate(
+      name: "en8", ipv4Addresses: ["169.254.1.8"], isUp: true, isWired: true, kind: .usb)
+    let lock = NSLock()
+    var acceptCount = 0
+    let firstAccept = expectation(description: "accept error observed")
+    let model = RemoteSessionModel(
+      identityService: "com.mtkg.macRemote.test.accept.identity.\(UUID().uuidString)",
+      peerService: "com.mtkg.macRemote.test.accept.peer.\(UUID().uuidString)",
+      screenPermissionCheck: { false }, inputPostingPermissionCheck: { false },
+      interfaceResolver: { _ in [LinkInterface(name: "en8", kind: .usb)] },
+      interfaceCandidateResolver: { [candidate] },
+      tcpListenerFactory: { _, _ in
+        FailingTCPListener {
+          lock.lock()
+          acceptCount += 1
+          let first = acceptCount == 1
+          lock.unlock()
+          if first { firstAccept.fulfill() }
+        }
+      }, identityStore: IdentityStoreProvider.current, allowsTestSessions: true)
+    defer { model.stop() }
+    model.start(settings: SessionSettings(
+      role: .secondary, interfaceName: "en8", compression: .none,
+      maximumInFlight: 1, clipboardSharingEnabled: false))
+    wait(for: [firstAccept], timeout: 5)
+    Thread.sleep(forTimeInterval: 1.2)
+    lock.lock(); let observedCount = acceptCount; lock.unlock()
+    XCTAssertLessThan(observedCount, 6, "accept failures must not spin")
+  }
+
+  func testInputPostingPermissionAcceptsEitherPermissionSource() {
+    XCTAssertTrue(
+      inputPostingPermissionGranted(accessibilityTrusted: true, postEventAccessGranted: false))
+    XCTAssertTrue(
+      inputPostingPermissionGranted(accessibilityTrusted: false, postEventAccessGranted: true))
+    XCTAssertTrue(
+      inputPostingPermissionGranted(accessibilityTrusted: true, postEventAccessGranted: true))
+    XCTAssertFalse(
+      inputPostingPermissionGranted(accessibilityTrusted: false, postEventAccessGranted: false))
+  }
+
+  func testPermissionRequestAcceptsAccessibilityPermissionWhenPostEventPromptReturnsFalse() {
+    let model = RemoteSessionModel(
+      inputPostingPermissionCheck: { true }, inputPostingPermissionRequest: { false },
+      identityStore: IdentityStoreProvider.current, allowsTestSessions: true)
+    model.requestInputPostingPermission()
+    XCTAssertTrue(model.inputPostingPermissionGranted)
+    XCTAssertEqual(model.status, "キーとマウスの操作を許可済み")
+    model.stop()
+  }
+
+  func testSecondaryPermissionPollingUsesInjectedCheckerWithoutTCCRequest() throws {
+    let identityService = "com.mtkg.macRemote.test.permission.identity.\(UUID().uuidString)"
+    let peerService = "com.mtkg.macRemote.test.permission.peer.\(UUID().uuidString)"
+    let beaconPort = try unusedPort(type: SOCK_DGRAM)
+    let tcpPort = try unusedPort(type: SOCK_STREAM)
+    let lock = NSLock()
+    var permission = false
+    let model = RemoteSessionModel(
+      identityService: identityService, peerService: peerService,
+      beaconPort: beaconPort, tcpPort: tcpPort,
+      screenPermissionCheck: { false },
+      inputPostingPermissionCheck: {
+        lock.lock(); defer { lock.unlock() }
+        return permission
+      },
+      inputPostingPermissionRequest: { XCTFail("TCC request must not be called"); return false },
+      interfaceResolver: { _ in [] }, allowsTestSessions: true)
+    defer {
+      model.stop()
+      try? IdentityStoreProvider.current.delete(service: identityService)
+      try? IdentityStoreProvider.current.delete(service: peerService)
+    }
+    let becameAllowed = expectation(description: "permission refresh observed injected state")
+    let subscription = model.$inputPostingPermissionGranted
+      .dropFirst()
+      .filter { $0 }
+      .sink { _ in becameAllowed.fulfill() }
+    model.start(settings: SessionSettings(
+      role: .secondary, interfaceName: "auto", compression: .none,
+      maximumInFlight: 1, clipboardSharingEnabled: false))
+    DispatchQueue.global().asyncAfter(deadline: .now() + 0.2) {
+      lock.lock(); permission = true; lock.unlock()
+    }
+    wait(for: [becameAllowed], timeout: 3)
+    withExtendedLifetime(subscription) {}
+  }
+
+  func testEmptyInterfaceInventoryWaitsWithoutSpinningAndStalePeersAreFiltered() throws {
+    let identityService = "com.mtkg.macRemote.test.empty.identity.\(UUID().uuidString)"
+    let peerService = "com.mtkg.macRemote.test.empty.peer.\(UUID().uuidString)"
+    let beaconPort = try unusedPort(type: SOCK_DGRAM)
+    let tcpPort = try unusedPort(type: SOCK_STREAM)
+    let countLock = NSLock()
+    var resolveCount = 0
+    let model = RemoteSessionModel(
+      identityService: identityService, peerService: peerService,
+      beaconPort: beaconPort, tcpPort: tcpPort,
+      screenPermissionCheck: { false },
+      inputPostingPermissionCheck: { false },
+      interfaceResolver: { _ in
+        countLock.lock(); resolveCount += 1; countLock.unlock()
+        return []
+      }, allowsTestSessions: true)
+    defer {
+      model.stop()
+      try? IdentityStoreProvider.current.delete(service: identityService)
+      try? IdentityStoreProvider.current.delete(service: peerService)
+    }
+    model.start(settings: SessionSettings(
+      role: .main, interfaceName: "auto", compression: .none,
+      maximumInFlight: 1, clipboardSharingEnabled: false))
+    let mainQueueResponsive = expectation(description: "empty inventory keeps UI queue responsive")
+    DispatchQueue.global().asyncAfter(deadline: .now() + 0.2) {
+      DispatchQueue.main.async { mainQueueResponsive.fulfill() }
+    }
+    Thread.sleep(forTimeInterval: 1.2)
+    wait(for: [mainQueueResponsive], timeout: 1)
+    countLock.lock(); let calls = resolveCount; countLock.unlock()
+    XCTAssertEqual(calls, 1)
+    let oldPeer = DiscoveredPeer(
+      name: "Old", address: "169.254.2.1", interfaceName: "en7",
+      key: Data(repeating: 1, count: 32), ready: true, proto: protocolVersion)
+    let currentPeer = DiscoveredPeer(
+      name: "Current", address: "169.254.3.1", interfaceName: "en8",
+      key: Data(repeating: 2, count: 32), ready: true, proto: protocolVersion)
+    XCTAssertEqual(
+      RemoteSessionModel.peersOnCurrentCandidates([oldPeer, currentPeer], candidateNames: ["en8"]),
+      [currentPeer])
+    let sameIdentityOnTwoInterfaces = [
+      DiscoveredPeer(name: "Same", address: "192.0.2.9", interfaceName: "en0",
+                     key: Data(repeating: 3, count: 32), ready: true, proto: protocolVersion),
+      DiscoveredPeer(name: "Same", address: "169.254.1.9", interfaceName: "bridge0",
+                     key: Data(repeating: 3, count: 32), ready: true, proto: protocolVersion),
+    ]
+    XCTAssertNotEqual(sameIdentityOnTwoInterfaces[0].id, sameIdentityOnTwoInterfaces[1].id)
+    XCTAssertEqual(RemoteSessionModel.peersOnCurrentCandidates(
+      sameIdentityOnTwoInterfaces, candidateNames: ["bridge0"]), [sameIdentityOnTwoInterfaces[1]])
+    XCTAssertEqual(RemoteSessionModel.orderedPeers(sameIdentityOnTwoInterfaces).map(\.interfaceName),
+                   ["bridge0", "en0"])
+  }
+
   func testCornerHoverTrackerIsSmallAndPassesClicksThrough() {
     let tracker = CornerHoverTrackingView(frame: CGRect(x: 0, y: 0, width: 140, height: 56))
     tracker.updateTrackingAreas()
@@ -149,10 +908,27 @@ final class RemoteSessionModelTests: MemoryStoreTestCase {
     XCTAssertEqual(settings.compression, .none)
     XCTAssertEqual(settings.maximumInFlight, 3)
     XCTAssertTrue(settings.clipboardSharingEnabled)
+    XCTAssertEqual(settings.interfaceName, NetworkInterfaceSelection.automaticName)
     settings.clipboardSharingEnabled = false
     XCTAssertFalse(AppSettings(defaults: defaults).clipboardSharingEnabled)
     defaults.set(256, forKey: "compression")
     XCTAssertEqual(AppSettings(defaults: defaults).compression, .none)
+    defaults.set("bridge0", forKey: "interfaceName")
+    XCTAssertEqual(AppSettings(defaults: defaults).interfaceName, "bridge0")
+    XCTAssertEqual(defaults.string(forKey: "interfaceName"), "bridge0")
+    defaults.set("en7", forKey: "interfaceName")
+    XCTAssertEqual(AppSettings(defaults: defaults).interfaceName, "en7")
+  }
+
+  func testAppSettingsMigratesLegacyBridgeOnlyOnce() {
+    let suite = "com.mtkg.macRemote.tests.migration.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    defaults.set("bridge0", forKey: "interfaceName")
+    XCTAssertEqual(AppSettings(defaults: defaults).interfaceName, "auto")
+    XCTAssertTrue(defaults.bool(forKey: "didMigrateBridge0ToAuto"))
+    defaults.set("bridge0", forKey: "interfaceName")
+    XCTAssertEqual(AppSettings(defaults: defaults).interfaceName, "bridge0")
   }
 
   func testDisplaySurfacesUseAlignedP3Buffers() throws {

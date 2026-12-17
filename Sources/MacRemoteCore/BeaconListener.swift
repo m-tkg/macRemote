@@ -10,14 +10,19 @@ struct ReceivedBeaconDatagram {
 /// Owns one bound UDP socket and receives validated beacons from it.
 public final class BeaconListener {
   private let descriptor: Int32
+  private let wakePipe: (read: Int32, write: Int32)
   private let ownKey: Data?
-  private let interface: LinkInterface
   private let closeLock = NSLock()
+  private var interfaces: [LinkInterface]
   private var isClosed = false
 
-  /// Binds one UDP socket to the selected interface and discovery port.
-  public init(interface: LinkInterface, ownKey: Data? = nil, port: UInt16 = Discovery.port) throws {
-    let socket = try Discovery.makeSocket(interface: interface)
+  /// Binds one UDP socket to all IPv4 interfaces and validates datagrams against current candidates.
+  public convenience init(interface: LinkInterface, ownKey: Data? = nil, port: UInt16 = Discovery.port) throws {
+    try self.init(interfaces: [interface], ownKey: ownKey, port: port)
+  }
+
+  public init(interfaces: [LinkInterface], ownKey: Data? = nil, port: UInt16 = Discovery.port) throws {
+    let socket = try Discovery.makeSocket()
     var address = sockaddr_in()
     address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
     address.sin_family = sa_family_t(AF_INET)
@@ -33,18 +38,51 @@ public final class BeaconListener {
       Darwin.close(socket)
       throw NSError(domain: NSPOSIXErrorDomain, code: Int(error))
     }
+    var wakeFDs: [Int32] = [0, 0]
+    guard pipe(&wakeFDs) == 0 else {
+      let error = errno
+      Darwin.close(socket)
+      throw NSError(domain: NSPOSIXErrorDomain, code: Int(error))
+    }
+    let readFlags = fcntl(wakeFDs[0], F_GETFL)
+    let writeFlags = fcntl(wakeFDs[1], F_GETFL)
+    guard readFlags >= 0, writeFlags >= 0,
+      fcntl(wakeFDs[0], F_SETFL, readFlags | O_NONBLOCK) == 0,
+      fcntl(wakeFDs[1], F_SETFL, writeFlags | O_NONBLOCK) == 0 else {
+      let error = errno
+      Darwin.close(socket)
+      Darwin.close(wakeFDs[0])
+      Darwin.close(wakeFDs[1])
+      throw NSError(domain: NSPOSIXErrorDomain, code: Int(error))
+    }
     descriptor = socket
+    wakePipe = (wakeFDs[0], wakeFDs[1])
     self.ownKey = ownKey
-    self.interface = interface
+    self.interfaces = interfaces
+  }
+
+  public func updateInterfaces(_ interfaces: [LinkInterface]) {
+    closeLock.lock()
+    self.interfaces = interfaces
+    closeLock.unlock()
   }
 
   deinit {
     close()
     Darwin.close(descriptor)
+    Darwin.close(wakePipe.read)
+    Darwin.close(wakePipe.write)
   }
 
   /// Receives one validated beacon, or returns nil when this call's deadline expires.
   public func receiveNext(timeout: TimeInterval) throws -> (Beacon, String)? {
+    guard let result = try receiveNextWithInterface(timeout: timeout) else { return nil }
+    return (result.0, result.1)
+  }
+
+  public func receiveNextWithInterface(timeout: TimeInterval)
+    throws -> (Beacon, String, String)?
+  {
     let deadline = ProcessInfo.processInfo.systemUptime + max(0, timeout)
     while true {
       closeLock.lock()
@@ -54,19 +92,29 @@ public final class BeaconListener {
       let remaining = deadline - ProcessInfo.processInfo.systemUptime
       guard remaining > 0 else { return nil }
       guard let datagram = try receiveDatagram(timeout: remaining) else { return nil }
-      guard
-        interface.accepts(
-          sourceInterfaceIndex: datagram.interfaceIndex, sourceAddress: datagram.sourceAddress),
-        let address = ipv4String(datagram.sourceAddress)
-      else { continue }
+      closeLock.lock()
+      let candidates = interfaces
+      closeLock.unlock()
+      guard let interfaceName = Self.matchingInterfaceName(
+        datagram, among: candidates), let interface = candidates.first(where: {
+          $0.name == interfaceName
+        }), let address = ipv4String(datagram.sourceAddress) else { continue }
       guard
         let beacon = try? Discovery.decodeBeacon(
           datagram.data,
           ownKey: ownKey,
           sourceIsLocal: interface.isLocalIPv4Address(datagram.sourceAddress))
       else { continue }
-      return (beacon, address)
+      return (beacon, address, interface.name)
     }
+  }
+
+  static func matchingInterfaceName(
+    _ datagram: ReceivedBeaconDatagram, among candidates: [LinkInterface]
+  ) -> String? {
+    candidates.first {
+      $0.accepts(sourceInterfaceIndex: datagram.interfaceIndex, sourceAddress: datagram.sourceAddress)
+    }?.name
   }
 
   /// Receives one valid IPv4 datagram with its kernel-reported incoming interface.
@@ -75,15 +123,32 @@ public final class BeaconListener {
     while true {
       let remaining = deadline - ProcessInfo.processInfo.systemUptime
       guard remaining > 0 else { return nil }
-      var pollDescriptor = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
+      var pollDescriptors = [
+        pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0),
+        pollfd(fd: wakePipe.read, events: Int16(POLLIN), revents: 0),
+      ]
       let milliseconds = Int32(min(Double(Int32.max), ceil(remaining * 1000)))
-      let pollResult = Darwin.poll(&pollDescriptor, 1, milliseconds)
+      let pollResult = Darwin.poll(&pollDescriptors, nfds_t(pollDescriptors.count), milliseconds)
       if pollResult == 0 { return nil }
       if pollResult < 0 {
         let pollError = errno
         if pollError == EINTR { continue }
         throw NSError(domain: NSPOSIXErrorDomain, code: Int(pollError))
       }
+      if pollDescriptors[1].revents & Int16(POLLIN) != 0 { return nil }
+      let socketEvents = pollDescriptors[0].revents
+      if socketEvents & Int16(POLLERR | POLLHUP | POLLNVAL) != 0 {
+        var socketErrorCode: Int32 = 0
+        var length = socklen_t(MemoryLayout<Int32>.size)
+        guard getsockopt(descriptor, SOL_SOCKET, SO_ERROR, &socketErrorCode, &length) == 0 else {
+          throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        throw NSError(
+          domain: NSPOSIXErrorDomain,
+          code: Int(socketErrorCode != 0 ? socketErrorCode :
+            (socketEvents & Int16(POLLNVAL) != 0 ? EBADF : EIO)))
+      }
+      guard socketEvents & Int16(POLLIN) != 0 else { continue }
       closeLock.lock()
       let wasClosed = isClosed
       closeLock.unlock()
@@ -104,7 +169,7 @@ public final class BeaconListener {
               message.msg_iovlen = 1
               message.msg_control = controlBuffer.baseAddress
               message.msg_controllen = socklen_t(controlBuffer.count)
-              let count = recvmsg(descriptor, &message, 0)
+              let count = recvmsg(descriptor, &message, MSG_DONTWAIT)
               let receiveError = errno
               let interfaceIndex: UInt32?
               if count >= 0 {
@@ -126,7 +191,9 @@ public final class BeaconListener {
       }
       let (count, receiveError, messageFlags, sourceLength, interfaceIndex) = result
       if count < 0 {
-        if receiveError == EINTR { continue }
+        if receiveError == EINTR || receiveError == EAGAIN || receiveError == EWOULDBLOCK {
+          continue
+        }
         throw NSError(domain: NSPOSIXErrorDomain, code: Int(receiveError))
       }
       guard count >= 0,
@@ -182,7 +249,8 @@ public final class BeaconListener {
     defer { closeLock.unlock() }
     guard !isClosed else { return }
     isClosed = true
-    _ = shutdown(descriptor, SHUT_RDWR)
+    var byte: UInt8 = 1
+    _ = write(wakePipe.write, &byte, 1)
   }
 }
 
