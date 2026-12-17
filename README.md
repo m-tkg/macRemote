@@ -4,14 +4,25 @@
 
 macRemote shares and controls the display of two Macs connected over Thunderbolt Bridge, USB, or a local network. One Mac runs as **Main** and displays the screen of the other Mac, which runs as **Secondary**.
 
+### Install and update
+
+Download `MacRemote.zip` from [GitHub Releases](https://github.com/m-tkg/macRemote/releases/latest), unzip it, and move `MacRemote.app` to Applications. In the app menu or menu bar menu, choose **Check for Updates…** to check manually. macRemote also checks at launch, every six hours, and after waking from sleep. When an update is available, choose **Update** to download and install it; the app restarts, and an active connection is interrupted.
+
+To publish a release, push a version tag. For example:
+
+```sh
+git tag v0.1.0 && git push origin v0.1.0
+```
+
 ### Requirements
 
 - Two Apple silicon Macs running macOS 14 or later
-- Xcode and XcodeGen (Swift is included with Xcode)
 - A Thunderbolt Bridge, USB network connection, or reachable local network
 - Accessibility (or PostEvent) permission for input control and Screen Recording permission for display capture
 
 ### Build
+
+To build from source, install Xcode and XcodeGen. Swift is included with Xcode.
 
 ```sh
 make build
@@ -21,7 +32,7 @@ make release
 
 `make` by itself only regenerates the Xcode project. `make build` and `make test` work without a Developer ID certificate and use ad hoc signing. `make release` requires a **Developer ID Application** certificate. If more than one matching certificate is installed, select one with `MR_RELEASE_SIGN_IDENTITY`.
 
-Optional local settings belong in the ignored `Config/Local.xcconfig` file. Replace the team ID placeholder with your own value. `MR_SECONDARY_HOST` is used by the optional `make deploy` target.
+Optional local settings belong in the ignored `Config/Local.xcconfig` file. `MR_SECONDARY_HOST` is used by the optional `make deploy` target.
 
 ```xcconfig
 DEVELOPMENT_TEAM = YOUR_TEAM_ID
@@ -33,7 +44,7 @@ The optional `make install`, `make deploy`, and `make zip` targets also build a 
 
 ### Use
 
-1. Build and launch macRemote on both Macs.
+1. Install and launch the latest macRemote release on both Macs.
 2. Set one Mac to **Main** and the other to **Secondary**.
 3. Use **Explore** on both Macs to find a peer, or select a discovered peer from the Main Mac's list.
 4. Confirm the pairing code shown on both Macs.
@@ -50,14 +61,25 @@ MIT. See [LICENSE](LICENSE).
 
 macRemote は、Thunderbolt Bridge、USB、または LAN で接続した2台の Mac の画面を共有し、操作するアプリです。一方を **Main**、画面を共有する側を **Secondary** として使います。
 
+### インストールとアップデート
+
+[GitHub Releases](https://github.com/m-tkg/macRemote/releases/latest) から `MacRemote.zip` をダウンロードして展開し、`MacRemote.app` を「アプリケーション」へ移動します。アプリのメニューまたはメニューバーのメニューから **アップデートを確認…** を選ぶと、手動で確認できます。起動時、6時間ごと、スリープから復帰したときにも自動で確認します。新しいバージョンが見つかったら **更新** を選ぶとダウンロードとインストールを行い、アプリを再起動します。接続中は接続が切断されます。
+
+リリースするには、バージョンタグを push します。例：
+
+```sh
+git tag v0.1.0 && git push origin v0.1.0
+```
+
 ### 動作環境
 
 - macOS 14 以降を搭載した Apple silicon Mac 2台
-- Xcode 本体、XcodeGen（Swift は Xcode に含まれます）
 - Thunderbolt Bridge、USB ネットワーク接続、または通信可能な LAN
 - 入力操作にはアクセシビリティ（または PostEvent）の許可、画面の取得には画面収録の許可
 
 ### ビルド
+
+ソースからビルドする場合は Xcode と XcodeGen が必要です。Swift は Xcode に含まれます。
 
 ```sh
 make build
@@ -67,7 +89,7 @@ make release
 
 `make` だけでは Xcode プロジェクトを再生成します。アプリのビルドには `make build` を使います。`make build` と `make test` は Developer ID 証明書なしで動作し、アドホック署名を使います。`make release` には **Developer ID Application** 証明書が必要です。該当する証明書が複数ある場合は `MR_RELEASE_SIGN_IDENTITY` で選択します。
 
-必要なローカル設定は Git 管理対象外の `Config/Local.xcconfig` に記述します。チーム ID の例は自分の値に置き換えてください。`MR_SECONDARY_HOST` は任意の `make deploy` ターゲットで使います。
+必要なローカル設定は Git 管理対象外の `Config/Local.xcconfig` に記述します。`MR_SECONDARY_HOST` は任意の `make deploy` ターゲットで使います。
 
 ```xcconfig
 DEVELOPMENT_TEAM = YOUR_TEAM_ID
@@ -79,7 +101,7 @@ MR_SECONDARY_HOST = secondary.local
 
 ### 使い方
 
-1. 2台の Mac で macRemote をビルドして起動します。
+1. 2台の Mac に macRemote の最新リリースをインストールして起動します。
 2. 一方を **Main**、もう一方を **Secondary** に設定します。
 3. 両方で **探索** を実行して相手を見つけるか、Main の一覧から相手を選びます。
 4. 両方に表示されるペアリング確認コードを照合して承認します。

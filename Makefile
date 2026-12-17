@@ -8,6 +8,13 @@ SECONDARY_FROM_CONFIG := $(shell if [ -f $(LOCAL_CONFIG) ]; then awk -F= '/^[[:s
 SECONDARY ?= $(SECONDARY_FROM_CONFIG)
 LOCAL_RELEASE_SIGN_IDENTITY := $(shell if [ -f $(LOCAL_CONFIG) ]; then awk -F= '/^[[:space:]]*MR_RELEASE_SIGN_IDENTITY[[:space:]]*=/ {value=$$2; sub(/;.*/, "", value); sub(/[[:space:]]*\/\/.*/, "", value); gsub(/"/, "", value); gsub(/^[[:space:]]+|[[:space:]]+$$/, "", value); print value; exit}' $(LOCAL_CONFIG); fi)
 RELEASE_SIGN_IDENTITY ?= $(if $(strip $(LOCAL_RELEASE_SIGN_IDENTITY)),$(LOCAL_RELEASE_SIGN_IDENTITY),Developer ID Application)
+VERSION_SETTINGS :=
+ifneq ($(origin MARKETING_VERSION),undefined)
+VERSION_SETTINGS += MARKETING_VERSION=$(MARKETING_VERSION)
+endif
+ifneq ($(origin CURRENT_PROJECT_VERSION),undefined)
+VERSION_SETTINGS += CURRENT_PROJECT_VERSION=$(CURRENT_PROJECT_VERSION)
+endif
 
 # Debug builds and tests inherit local signing settings; Release is signed by sign_release.sh.
 ifeq ($(strip $(LOCAL_TEAM)),)
@@ -20,17 +27,17 @@ gen:
 	$(XCODEGEN) generate
 
 build: gen
-	xcodebuild -project $(PROJECT) -scheme MacRemote -configuration Debug build $(SIGNING_SETTINGS)
+	xcodebuild -project $(PROJECT) -scheme MacRemote -configuration Debug build $(SIGNING_SETTINGS) $(VERSION_SETTINGS)
 
 test: gen
-	xcodebuild -project $(PROJECT) -scheme MacRemoteCoreTests test $(SIGNING_SETTINGS)
+	xcodebuild -project $(PROJECT) -scheme MacRemoteCoreTests test $(SIGNING_SETTINGS) $(VERSION_SETTINGS)
 
 probe: gen
-	xcodebuild -project $(PROJECT) -scheme mrprobe build $(SIGNING_SETTINGS)
+	xcodebuild -project $(PROJECT) -scheme mrprobe build $(SIGNING_SETTINGS) $(VERSION_SETTINGS)
 
 release: gen
 	@Scripts/sign_release.sh --check "$(RELEASE_SIGN_IDENTITY)"
-	xcodebuild -project $(PROJECT) -scheme MacRemote -configuration Release -derivedDataPath build/DerivedData build CODE_SIGNING_ALLOWED=NO CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO ENABLE_HARDENED_RUNTIME=YES
+	xcodebuild -project $(PROJECT) -scheme MacRemote -configuration Release -derivedDataPath build/DerivedData build CODE_SIGNING_ALLOWED=NO CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO ENABLE_HARDENED_RUNTIME=YES $(VERSION_SETTINGS)
 	@Scripts/package_release.sh build/DerivedData/Build/Products/Release/MacRemote.app "$(RELEASE_SIGN_IDENTITY)"
 
 install:

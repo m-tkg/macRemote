@@ -124,6 +124,7 @@ struct MacRemoteApp: App {
   @Environment(\.openWindow) private var openWindow
   @StateObject private var settings: AppSettings
   @StateObject private var model: RemoteSessionModel
+  @State private var updateCoordinator: UpdateCoordinator
   private var settingsCancellables: Set<AnyCancellable>
   @State private var didStart = false
   private var terminationObserver: NSObjectProtocol?
@@ -154,6 +155,8 @@ struct MacRemoteApp: App {
     _settings = StateObject(wrappedValue: settings)
     let model = RemoteSessionModel()
     _model = StateObject(wrappedValue: model)
+    _updateCoordinator = State(initialValue: UpdateCoordinator(
+      isSessionActive: { model.connected || model.connecting }))
     settingsCancellables = settings.bind(to: model, refreshInterfaceOptions: !isTestHost)
     terminationObserver = NotificationCenter.default.addObserver(
       forName: NSApplication.willTerminateNotification, object: nil, queue: nil
@@ -196,6 +199,10 @@ struct MacRemoteApp: App {
     }
     .windowResizability(.contentSize)
     .commands {
+      CommandGroup(after: .appInfo) {
+        Button(updateCoordinator.menuTitle) { updateCoordinator.checkForUpdates() }
+          .disabled(updateCoordinator.isUpdating || updateCoordinator.isPresentingDialog)
+      }
       CommandGroup(replacing: .appSettings) {
         Button("設定を開く") {
           appDelegate.showSettingsWindow { openWindow(id: "settings") }
@@ -213,7 +220,7 @@ struct MacRemoteApp: App {
       }
     }
     MenuBarExtra {
-      MenuBarContents(model: model, appDelegate: appDelegate)
+      MenuBarContents(model: model, appDelegate: appDelegate, updateCoordinator: updateCoordinator)
     } label: {
       Image("MenuBarIcon").renderingMode(.template)
         .onAppear {
@@ -229,6 +236,7 @@ struct MacRemoteApp: App {
     model.onApprovalRequested = { appDelegate.showMainWindow() }
     guard !IdentityStoreProvider.isTestHost, !didStart else { return }
     didStart = true
+    updateCoordinator.start()
     NSApp.setActivationPolicy(.regular)
     model.start(settings: settings.snapshot)
   }
@@ -237,6 +245,7 @@ struct MacRemoteApp: App {
 private struct MenuBarContents: View {
   @ObservedObject var model: RemoteSessionModel
   let appDelegate: MacRemoteAppDelegate
+  let updateCoordinator: UpdateCoordinator
   @Environment(\.openWindow) private var openWindow
 
   var body: some View {
@@ -248,6 +257,8 @@ private struct MenuBarContents: View {
     Divider()
     Button("ウィンドウを開く") { appDelegate.showMainWindow() }
     Button("設定を開く") { appDelegate.showSettingsWindow { openWindow(id: "settings") } }
+    Button(updateCoordinator.menuTitle) { updateCoordinator.checkForUpdates() }
+      .disabled(updateCoordinator.isUpdating || updateCoordinator.isPresentingDialog)
     if model.settings.role == .main {
       if model.peers.isEmpty {
         Text("接続先を検索中")

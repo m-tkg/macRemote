@@ -1,0 +1,217 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release version (optional; defaults to project.yml)
+        required: false
+        type: string
+      allow_unsigned:
+        description: Allow an ad-hoc, non-notarized build when credentials are unavailable
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Resolve version
+        id: version
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+          GITHUB_REF_TYPE: ${{ github.ref_type }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            TAG="$GITHUB_REF_NAME"
+          else
+            VERSION="$REQUESTED_VERSION"
+            if [ -z "$VERSION" ]; then
+              VERSION="$(awk -F': ' '/^[[:space:]]*MARKETING_VERSION:/ {gsub(/[ '\''\"]/, "", $2); print $2; exit}' project.yml)"
+            fi
+            VERSION="${VERSION#v}"
+            TAG="v$VERSION"
+          fi
+          if [[ ! "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Release tag must use vMAJOR.MINOR.PATCH with an optional prerelease suffix." >&2
+            exit 1
+          fi
+          VERSION="${BASH_REMATCH[1]}"
+          PRERELEASE=false
+          [[ "$TAG" == *-* ]] && PRERELEASE=true
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "marketing_version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
+          echo "Resolved release tag: $TAG (prerelease=$PRERELEASE)"
+
+      - name: Check existing release
+        id: existing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "Release already exists; skipping the remaining steps."
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check release credentials
+        id: credentials
+        if: steps.existing.outputs.exists == 'false'
+        env:
+          P12_BASE64: ${{ secrets.SIGNING_CERTIFICATE_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.SIGNING_CERTIFICATE_PASSWORD }}
+          SIGNING_IDENTITY: ${{ secrets.SIGNING_IDENTITY }}
+          NOTARY_APPLE_ID: ${{ secrets.NOTARY_APPLE_ID }}
+          NOTARY_PASSWORD: ${{ secrets.NOTARY_PASSWORD }}
+          NOTARY_TEAM_ID: ${{ secrets.NOTARY_TEAM_ID }}
+          ALLOW_UNSIGNED: ${{ inputs.allow_unsigned }}
+          GITHUB_REF_TYPE: ${{ github.ref_type }}
+        run: |
+          if [[ -n "$P12_BASE64" && -n "$P12_PASSWORD" && -n "$SIGNING_IDENTITY" &&
+                -n "$NOTARY_APPLE_ID" && -n "$NOTARY_PASSWORD" && -n "$NOTARY_TEAM_ID" ]]; then
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "notarize=true" >> "$GITHUB_OUTPUT"
+          elif [[ "$GITHUB_REF_TYPE" != "tag" && "$ALLOW_UNSIGNED" == "true" ]]; then
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "notarize=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Release credentials are missing; this manually requested build will use an ad-hoc signature and will not be notarized."
+          else
+            echo "::error::Signing and notarization credentials are required for this release."
+            exit 1
+          fi
+
+      - name: Install XcodeGen
+        if: steps.existing.outputs.exists == 'false'
+        run: brew install xcodegen
+
+      - name: Import signing certificate
+        if: steps.credentials.outputs.signed == 'true'
+        env:
+          P12_BASE64: ${{ secrets.SIGNING_CERTIFICATE_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.SIGNING_CERTIFICATE_PASSWORD }}
+        run: |
+          CERT_PATH="$RUNNER_TEMP/macremote-signing.p12"
+          KEYCHAIN_PATH="$RUNNER_TEMP/macremote-signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(uuidgen)"
+          echo "::add-mask::$KEYCHAIN_PASSWORD"
+          printf '%s' "$P12_BASE64" | base64 --decode > "$CERT_PATH"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          echo "SIGN_KEYCHAIN=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -k "$KEYCHAIN_PATH" -P "$P12_PASSWORD" -T /usr/bin/codesign >/dev/null
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH" >/dev/null 2>&1
+          KEYCHAIN_ARGS=("$KEYCHAIN_PATH")
+          while IFS= read -r keychain; do
+            [[ -n "$keychain" ]] && KEYCHAIN_ARGS+=("$keychain")
+          done < <(security list-keychains -d user | sed -E 's/^[[:space:]]*"([^"]+)"[[:space:]]*$/\1/')
+          security list-keychains -d user -s "${KEYCHAIN_ARGS[@]}"
+          rm -f "$CERT_PATH"
+
+      - name: Build and package release
+        if: steps.existing.outputs.exists == 'false'
+        env:
+          RELEASE_SIGN_IDENTITY: ${{ steps.credentials.outputs.signed == 'true' && secrets.SIGNING_IDENTITY || '-' }}
+          MARKETING_VERSION: ${{ steps.version.outputs.marketing_version }}
+          CURRENT_PROJECT_VERSION: ${{ github.run_number }}
+        run: make release
+
+      - name: Notarize and staple
+        if: steps.existing.outputs.exists == 'false' && steps.credentials.outputs.notarize == 'true'
+        env:
+          NOTARY_APPLE_ID: ${{ secrets.NOTARY_APPLE_ID }}
+          NOTARY_PASSWORD: ${{ secrets.NOTARY_PASSWORD }}
+          NOTARY_TEAM_ID: ${{ secrets.NOTARY_TEAM_ID }}
+        run: |
+          APP_PATH="build/Release/MacRemote.app"
+          NOTARY_ZIP="$RUNNER_TEMP/MacRemote-notarization.zip"
+          NOTARY_RESULT="$RUNNER_TEMP/macremote-notary-result.json"
+          NOTARY_ERROR="$RUNNER_TEMP/macremote-notary-error.log"
+          ditto -c -k --keepParent "$APP_PATH" "$NOTARY_ZIP"
+          if ! xcrun notarytool submit "$NOTARY_ZIP" \
+            --apple-id "$NOTARY_APPLE_ID" \
+            --password "$NOTARY_PASSWORD" \
+            --team-id "$NOTARY_TEAM_ID" \
+            --wait --output-format json >"$NOTARY_RESULT" 2>"$NOTARY_ERROR"; then
+            python3 - "$NOTARY_RESULT" "$NOTARY_ERROR" <<'PY'
+          import os, pathlib, sys
+          message = "\n".join(
+              pathlib.Path(path).read_text(errors="replace")
+              for path in sys.argv[1:]
+              if pathlib.Path(path).exists() and pathlib.Path(path).stat().st_size
+          )
+          for name in ("NOTARY_APPLE_ID", "NOTARY_PASSWORD", "NOTARY_TEAM_ID"):
+              secret = os.environ.get(name, "")
+              if secret:
+                  message = message.replace(secret, "[REDACTED]")
+          print(message, file=sys.stderr, end="")
+          PY
+            exit 1
+          fi
+          read -r SUBMISSION_ID NOTARY_STATUS < <(python3 -c 'import json, sys; result=json.load(open(sys.argv[1])); print(result["id"], result["status"])' "$NOTARY_RESULT")
+          echo "Notarization submission $SUBMISSION_ID status: $NOTARY_STATUS"
+          if [[ "$NOTARY_STATUS" != "Accepted" ]]; then
+            NOTARY_LOG="$RUNNER_TEMP/macremote-notary-log.json"
+            xcrun notarytool log "$SUBMISSION_ID" \
+              --apple-id "$NOTARY_APPLE_ID" \
+              --password "$NOTARY_PASSWORD" \
+              --team-id "$NOTARY_TEAM_ID" \
+              >"$NOTARY_LOG" 2>&1 || true
+            python3 - "$NOTARY_LOG" <<'PY'
+          import os, pathlib, sys
+          message = pathlib.Path(sys.argv[1]).read_text(errors="replace")
+          for name in ("NOTARY_APPLE_ID", "NOTARY_PASSWORD", "NOTARY_TEAM_ID"):
+              secret = os.environ.get(name, "")
+              if secret:
+                  message = message.replace(secret, "[REDACTED]")
+          print(message, end="")
+          PY
+            exit 1
+          fi
+          xcrun stapler staple "$APP_PATH"
+          xcrun stapler validate "$APP_PATH"
+          rm -f "$NOTARY_ZIP" "$NOTARY_RESULT" "$NOTARY_ERROR"
+
+      - name: Create release archive
+        if: steps.existing.outputs.exists == 'false'
+        run: ditto -c -k --keepParent build/Release/MacRemote.app MacRemote.zip
+
+      - name: Publish GitHub Release
+        if: steps.existing.outputs.exists == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+          IS_PRERELEASE: ${{ steps.version.outputs.prerelease }}
+          FORCE_PRERELEASE: ${{ steps.credentials.outputs.signed == 'false' }}
+        run: |
+          PRERELEASE_FLAG=()
+          if [ "$IS_PRERELEASE" = "true" ] || [ "$FORCE_PRERELEASE" = "true" ]; then
+            PRERELEASE_FLAG=(--prerelease)
+          fi
+          gh release create "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "$RELEASE_TAG" \
+            --generate-notes \
+            "${PRERELEASE_FLAG[@]}" \
+            MacRemote.zip
+
+      - name: Clean up signing keychain
+        if: ${{ always() }}
+        run: |
+          KEYCHAIN_TO_DELETE="${SIGN_KEYCHAIN:-$RUNNER_TEMP/macremote-signing.keychain-db}"
+          security delete-keychain "$KEYCHAIN_TO_DELETE" >/dev/null 2>&1 || true
+          rm -f "$RUNNER_TEMP/macremote-signing.p12"
