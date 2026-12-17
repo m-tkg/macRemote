@@ -6,10 +6,24 @@ import SwiftUI
 
 private let showMainWindowNotification = Notification.Name("com.mtkg.macRemote.showMainWindow")
 
+private enum InstanceLockState: Equatable {
+  case acquired
+  case heldByOther
+  case unavailable
+}
+
+private enum ExistingInstanceRequestResult {
+  case acquired
+  case existingInstance
+  case unavailable
+  case busyWithoutVisibleProcess
+}
+
 private final class MacRemoteInstanceLock {
   static let shared = MacRemoteInstanceLock()
   private let descriptor: Int32
   private(set) var isOwner: Bool
+  private(set) var state: InstanceLockState
 
   private init() {
     let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -19,18 +33,47 @@ private final class MacRemoteInstanceLock {
     } catch {
       descriptor = -1
       isOwner = false
+      state = .unavailable
+      NSLog("macRemote: could not create instance lock directory: %@", error.localizedDescription)
       return
     }
     descriptor = open(support.appendingPathComponent("instance.lock").path,
-                      O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
-    isOwner = descriptor >= 0 && flock(descriptor, LOCK_EX | LOCK_NB) == 0
+                      O_CREAT | O_RDWR | O_CLOEXEC, S_IRUSR | S_IWUSR)
+    guard descriptor >= 0 else {
+      isOwner = false
+      state = .unavailable
+      NSLog("macRemote: could not open instance lock: errno=%d", errno)
+      return
+    }
+    if flock(descriptor, LOCK_EX | LOCK_NB) == 0 {
+      isOwner = true
+      state = .acquired
+    } else {
+      isOwner = false
+      state = Self.isLockHeldError(errno) ? .heldByOther : .unavailable
+      if state == .unavailable {
+        NSLog("macRemote: could not acquire instance lock: errno=%d", errno)
+      }
+    }
   }
 
   func tryAcquire() -> Bool {
     guard descriptor >= 0 else { return false }
-    guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else { return false }
+    guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
+      let error = errno
+      state = Self.isLockHeldError(error) ? .heldByOther : .unavailable
+      if state == .unavailable {
+        NSLog("macRemote: could not acquire instance lock: errno=%d", error)
+      }
+      return false
+    }
     isOwner = true
+    state = .acquired
     return true
+  }
+
+  private static func isLockHeldError(_ error: Int32) -> Bool {
+    error == EWOULDBLOCK || error == EAGAIN
   }
 
   deinit {
@@ -39,21 +82,39 @@ private final class MacRemoteInstanceLock {
   }
 }
 
-private func requestExistingInstanceToShowWindow(bundleIdentifier: String) -> Bool {
+private func requestExistingInstanceToShowWindow(bundleIdentifier: String)
+  -> ExistingInstanceRequestResult
+{
   for _ in 0..<25 {
-    if MacRemoteInstanceLock.shared.tryAcquire() { return true }
+    if MacRemoteInstanceLock.shared.tryAcquire() { return .acquired }
+    if MacRemoteInstanceLock.shared.state == .unavailable { return .unavailable }
     if let existing = NSRunningApplication.runningApplications(
       withBundleIdentifier: bundleIdentifier
     ).first(where: {
       $0.processIdentifier != ProcessInfo.processInfo.processIdentifier && !$0.isTerminated
     }) {
-      DistributedNotificationCenter.default().postNotificationName(
-        showMainWindowNotification, object: nil, userInfo: nil, deliverImmediately: true)
-      existing.activate(options: [.activateAllWindows])
+      if existing.isFinishedLaunching {
+        DistributedNotificationCenter.default().postNotificationName(
+          showMainWindowNotification, object: nil, userInfo: nil, deliverImmediately: true)
+        existing.activate(options: [.activateAllWindows])
+        return .existingInstance
+      }
     }
     usleep(50_000)
   }
-  return MacRemoteInstanceLock.shared.tryAcquire()
+  if MacRemoteInstanceLock.shared.tryAcquire() { return .acquired }
+  if MacRemoteInstanceLock.shared.state == .unavailable { return .unavailable }
+  if let existing = NSRunningApplication.runningApplications(
+    withBundleIdentifier: bundleIdentifier
+  ).first(where: {
+    $0.processIdentifier != ProcessInfo.processInfo.processIdentifier && !$0.isTerminated
+  }), existing.isFinishedLaunching {
+    DistributedNotificationCenter.default().postNotificationName(
+      showMainWindowNotification, object: nil, userInfo: nil, deliverImmediately: true)
+    existing.activate(options: [.activateAllWindows])
+    return .existingInstance
+  }
+  return .busyWithoutVisibleProcess
 }
 
 @main
@@ -68,10 +129,20 @@ struct MacRemoteApp: App {
 
   init() {
     let isTestHost = IdentityStoreProvider.isTestHost
-    if !isTestHost, !MacRemoteInstanceLock.shared.isOwner {
-      let acquired = requestExistingInstanceToShowWindow(
+    if !isTestHost, !MacRemoteInstanceLock.shared.isOwner,
+      MacRemoteInstanceLock.shared.state != .unavailable
+    {
+      let result = requestExistingInstanceToShowWindow(
         bundleIdentifier: Bundle.main.bundleIdentifier ?? "com.mtkg.macRemote")
-      if !acquired { Darwin.exit(0) }
+      switch result {
+      case .acquired, .unavailable:
+        break
+      case .existingInstance:
+        Darwin.exit(0)
+      case .busyWithoutVisibleProcess:
+        NSLog("macRemote: instance lock is busy but no running application was found")
+        Darwin.exit(1)
+      }
     }
     let defaults =
       isTestHost
@@ -105,12 +176,7 @@ struct MacRemoteApp: App {
         .frame(minWidth: 780, minHeight: 540)
         .onAppear {
           appDelegate.installMainWindowOpener { openWindow(id: "main") }
-          model.onApprovalRequested = { appDelegate.showMainWindow() }
-          if !IdentityStoreProvider.isTestHost, !didStart {
-            didStart = true
-            NSApp.setActivationPolicy(.regular)
-            model.start(settings: settings.snapshot)
-          }
+          startModelIfNeeded()
         }
         .onChange(of: settings.role) { _, _ in
           model.restart(settings: settings.snapshot)
@@ -149,14 +215,18 @@ struct MacRemoteApp: App {
       Image("MenuBarIcon").renderingMode(.template)
         .onAppear {
           appDelegate.installMainWindowOpener { openWindow(id: "main") }
-          if !IdentityStoreProvider.isTestHost, !didStart {
-            didStart = true
-            NSApp.setActivationPolicy(.regular)
-            model.start(settings: settings.snapshot)
-          }
+          startModelIfNeeded()
         }
     }
     .menuBarExtraStyle(.menu)
+  }
+
+  private func startModelIfNeeded() {
+    model.onApprovalRequested = { appDelegate.showMainWindow() }
+    guard !IdentityStoreProvider.isTestHost, !didStart else { return }
+    didStart = true
+    NSApp.setActivationPolicy(.regular)
+    model.start(settings: settings.snapshot)
   }
 }
 
@@ -262,6 +332,7 @@ private final class MacRemoteAppDelegate: NSObject, NSApplicationDelegate {
     DispatchQueue.main.async { [weak self] in
       guard let self else { return }
       if let window = self.mainWindow { self.activate(window) }
+      else { NSApp.activate() }
     }
   }
 
@@ -277,18 +348,22 @@ private final class MacRemoteAppDelegate: NSObject, NSApplicationDelegate {
 
   @objc private func windowBecameKey(_ notification: Notification) {
     guard let window = notification.object as? NSWindow,
-      window.styleMask.contains(.titled)
+      window.sheetParent == nil, window.styleMask.contains(.titled)
     else { return }
     NSApp.setActivationPolicy(.regular)
     setMainWindow(window)
   }
 
   @objc private func windowClosed(_ notification: Notification) {
-    let closingWindow = notification.object as? NSWindow
+    guard let closingWindow = notification.object as? NSWindow,
+      closingWindow.sheetParent == nil
+    else { return }
     if closingWindow === mainWindow { mainWindow = nil }
     DispatchQueue.main.async {
+      guard !self.activateWhenWindowAppears, self.mainWindow == nil else { return }
       let hasVisibleWindow = NSApp.windows.contains {
-        $0 !== closingWindow && $0.isVisible && $0.styleMask.contains(.titled)
+        $0 !== closingWindow && $0.sheetParent == nil && $0.isVisible
+          && $0.styleMask.contains(.titled)
       }
       if !hasVisibleWindow { NSApp.setActivationPolicy(.accessory) }
     }

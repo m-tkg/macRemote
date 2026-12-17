@@ -12,8 +12,9 @@ identity_names=()
 while IFS='|' read -r hash name; do
   hash=${hash//[[:space:]]/}; name=${name#\"}; name=${name%\"}
   [[ -n $hash && -n $name ]] || continue
-  if [[ $requested_identity == "$hash" || $requested_identity == "$name" ||
-        ($requested_identity == "Developer ID Application" && $name == "Developer ID Application:"*) ]]; then
+  if [[ $name == "Developer ID Application:"* &&
+        ($requested_identity == "$hash" || $requested_identity == "$name" ||
+          $requested_identity == "Developer ID Application") ]]; then
     identity_hashes+=("$hash")
     identity_names+=("$name")
   fi
@@ -32,7 +33,9 @@ if [[ ${#identity_hashes[@]} -eq 0 ]]; then
 fi
 if [[ ${#identity_hashes[@]} -gt 1 ]]; then
   echo "More than one Developer ID Application identity is available. Set MR_RELEASE_SIGN_IDENTITY in Config/Local.xcconfig to the exact identity name or hash." >&2
-  printf '  %s (%s)\n' "${identity_names[@]}" "${identity_hashes[@]}" >&2
+  for i in "${!identity_hashes[@]}"; do
+    printf '  %s (%s)\n' "${identity_names[$i]}" "${identity_hashes[$i]}" >&2
+  done
   exit 1
 fi
 identity_hash=${identity_hashes[0]}

@@ -1,5 +1,16 @@
 import Foundation
 
+/// Value token used to reject work queued before a surface reset.
+public struct SurfaceGeneration: Equatable {
+  public private(set) var value: UInt64 = 0
+
+  public init() {}
+
+  public mutating func invalidate() { value &+= 1 }
+
+  public func accepts(_ token: UInt64) -> Bool { token == value }
+}
+
 /// Pure ACK-window flow control with the newest deferred frame retained while blocked.
 public struct FrameFlowController<Frame> {
   /// A deferred frame released when an acknowledgement opens a slot.

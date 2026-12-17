@@ -58,6 +58,8 @@ final class CornerHoverTrackingView: NSView {
 final class RemoteSurfacePresenter {
   private weak var view: SurfaceView?
   private var lastSurface: IOSurface?
+  private let generationLock = NSLock()
+  private var generation = SurfaceGeneration()
 
   func attach(_ view: SurfaceView) {
     guard Thread.isMainThread else {
@@ -76,8 +78,15 @@ final class RemoteSurfacePresenter {
   }
 
   func display(_ surface: IOSurface, onApplied: @escaping () -> Void) {
+    generationLock.lock()
+    let displayGeneration = generation.value
+    generationLock.unlock()
     DispatchQueue.main.async { [weak self] in
       guard let self else { return }
+      self.generationLock.lock()
+      let isCurrent = self.generation.accepts(displayGeneration)
+      self.generationLock.unlock()
+      guard isCurrent else { return }
       self.lastSurface = surface
       guard let view = self.view, view.window != nil else {
         onApplied()
@@ -92,6 +101,9 @@ final class RemoteSurfacePresenter {
       DispatchQueue.main.async { [weak self] in self?.clear() }
       return
     }
+    generationLock.lock()
+    generation.invalidate()
+    generationLock.unlock()
     lastSurface = nil
     view?.display(nil, onApplied: {})
   }
@@ -280,7 +292,6 @@ final class SurfaceView: NSView {
       return
     }
     let code = UInt16(event.keyCode)
-    if isDown { inputModeKeySynthesis.keyDown(code) }
     if isDown { inputModeKeySynthesis.keyDown(code) }
     let eventFlags =
       (event.cgEvent?.flags.rawValue ?? modifierFlags)

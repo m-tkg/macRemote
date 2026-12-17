@@ -976,7 +976,12 @@ final class RemoteSessionModel: ObservableObject {
         } else if let socket {
           self.publishDisconnected(error: error, run: run, socket: socket)
         } else {
-          DispatchQueue.main.async { self.connecting = false }
+          DispatchQueue.main.async {
+            guard self.isRunActive(run),
+              self.isReconnectGenerationCurrent(attemptGeneration)
+            else { return }
+            self.connecting = false
+          }
         }
       }
     }
@@ -1040,17 +1045,18 @@ final class RemoteSessionModel: ObservableObject {
       for activeSocket in sockets where activeSocket !== socket { activeSocket.close() }
     } else {
       sockets.forEach { $0.close() }
-      if let socket {
-        stateLock.lock()
-        let identifier = ObjectIdentifier(socket)
+      stateLock.lock()
+      for activeSocket in sockets {
+        let identifier = ObjectIdentifier(activeSocket)
         activeSockets.removeValue(forKey: identifier)
         intentionalSockets.remove(identifier)
-        if socketTransport === socket {
+        if socketTransport === activeSocket {
           socketTransport = nil
           recordConnection = nil
+          captureSender = nil
         }
-        stateLock.unlock()
       }
+      stateLock.unlock()
       connecting = false
       reconnecting = false
       connected = false

@@ -21,6 +21,15 @@ class MemoryStoreTestCase: XCTestCase {
 
 final class CoreTests: MemoryStoreTestCase {
 
+  func testSurfaceGenerationRejectsWorkCapturedBeforeClear() {
+    var generation = SurfaceGeneration()
+    let queuedDisplay = generation.value
+    XCTAssertTrue(generation.accepts(queuedDisplay))
+    generation.invalidate()
+    XCTAssertFalse(generation.accepts(queuedDisplay))
+    XCTAssertTrue(generation.accepts(generation.value))
+  }
+
   func testInputEventRoundTripsAndRejectsInvalidPackets() throws {
     let events: [InputEvent] = [
       .key(timestamp: 42, code: 255, isDown: true, flags: 0x0010_0000, isRepeat: true),
