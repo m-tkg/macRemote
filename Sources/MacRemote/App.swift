@@ -476,12 +476,14 @@ private struct MainWindow: View {
       .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
     .onAppear {
+      // The delegate outlives this view; keep only a weak reference to the session.
+      weak var session = model
       appDelegate.sessionCloseHandlers = (
-        shouldConfirm: { [weak model] in
-          guard let model else { return false }
-          return model.settings.role == .main && (model.connected || model.connecting)
+        shouldConfirm: {
+          guard let session else { return false }
+          return session.settings.role == .main && (session.connected || session.connecting)
         },
-        disconnect: { [weak model] in model?.disconnect() }
+        disconnect: { session?.disconnect() }
       )
       if let hostWindow {
         appDelegate.setMainWindow(hostWindow)
