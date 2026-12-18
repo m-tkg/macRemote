@@ -1,6 +1,7 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import Synchronization
 import MacRemoteCore
 import ScreenCaptureKit
 
@@ -44,9 +45,8 @@ public enum VirtualDisplayError: LocalizedError, CustomStringConvertible {
 public final class VirtualDisplay {
   public let displayID: CGDirectDisplayID
   private let originalOrigins: [DisplayOrigin]
-  private let lock = NSLock()
-  private var handle: MRVirtualDisplayHandle?
-  private var destroyed = false
+  /// The runtime handle, until `destroy` takes it; nil afterwards.
+  private let handle: Mutex<MRVirtualDisplayHandle?>
 
   public init(
     request: DisplayRequest,
@@ -62,8 +62,8 @@ public final class VirtualDisplay {
         error: &runtimeError)
     else { throw runtimeError ?? VirtualDisplayError.classesUnavailable }
     displayID = created.displayID
+    handle = Mutex(created)
     guard displayID != 0 else { throw VirtualDisplayError.creationFailed }
-    handle = created
     do {
       try Self.waitUntilActive(displayID, isCancelled: isCancelled)
       guard !isCancelled() else { throw VirtualDisplayError.cancelled }
@@ -102,16 +102,11 @@ public final class VirtualDisplay {
   }
 
   public func destroy() {
-    lock.lock()
-    guard !destroyed else {
-      lock.unlock()
-      return
-    }
-    destroyed = true
-    let oldHandle = handle
-    handle = nil
-    lock.unlock()
-    oldHandle?.destroy()
+    guard let oldHandle = handle.withLock({ handle in
+      defer { handle = nil }
+      return handle
+    }) else { return }
+    oldHandle.destroy()
     restoreOriginalLayout()
   }
 

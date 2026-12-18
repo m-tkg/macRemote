@@ -1,13 +1,15 @@
 import Darwin
 import Foundation
+import Synchronization
 
 /// Owns one connected BSD socket and serializes writes to its byte stream.
 public final class SocketTransport {
   private let descriptor: Int32
-  private let sendLock = NSLock()
-  private let closeLock = NSLock()
+  /// Held for a whole write so concurrent records cannot interleave.
+  private let sendLock = Mutex(())
   private let interfaceIndex: UInt32
-  private var isClosed = false
+  /// Whether `close` has run. Held while the descriptor is used, so it is not shut down meanwhile.
+  private let isClosed = Mutex(false)
 
   /// Takes ownership of an already-created socket descriptor.
   public init(fd: Int32, interface: LinkInterface) {
@@ -17,14 +19,14 @@ public final class SocketTransport {
 
   /// Returns the connected peer's IPv4 address when available.
   public var remoteAddress: String? {
-    closeLock.lock()
-    defer { closeLock.unlock() }
-    guard !isClosed else { return nil }
     var address = sockaddr_in()
     var length = socklen_t(MemoryLayout<sockaddr_in>.size)
-    let result = withUnsafeMutablePointer(to: &address) { pointer in
-      pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-        getpeername(descriptor, $0, &length)
+    let result: Int32? = isClosed.withLock { closed in
+      guard !closed else { return nil }
+      return withUnsafeMutablePointer(to: &address) { pointer in
+        pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+          getpeername(descriptor, $0, &length)
+        }
       }
     }
     guard result == 0,
@@ -76,8 +78,10 @@ public final class SocketTransport {
 
   /// Sends all bytes, holding a lock so concurrent records cannot interleave.
   public func sendAll(_ data: Data) throws {
-    sendLock.lock()
-    defer { sendLock.unlock() }
+    try sendLock.withLock { _ in try sendAllLocked(data) }
+  }
+
+  private func sendAllLocked(_ data: Data) throws {
     try data.withUnsafeBytes { buffer in
       var sent = 0
       while sent < buffer.count {
@@ -171,24 +175,22 @@ public final class SocketTransport {
 
   /// Closes the owned descriptor once. Safe to call repeatedly.
   public func close() {
-    closeLock.lock()
-    defer { closeLock.unlock() }
-    guard !isClosed else {
-      return
+    isClosed.withLock { closed in
+      guard !closed else { return }
+      closed = true
+      _ = shutdown(descriptor, SHUT_RDWR)
     }
-    isClosed = true
-    _ = shutdown(descriptor, SHUT_RDWR)
   }
 
   /// Checks for an orderly peer close without consuming pending bytes.
   public func isPeerDisconnected() -> Bool {
-    closeLock.lock()
-    defer { closeLock.unlock() }
-    guard !isClosed else { return true }
-    var byte: UInt8 = 0
-    let result = recv(descriptor, &byte, 1, MSG_PEEK | MSG_DONTWAIT)
-    if result == 0 { return true }
-    return result < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR
+    isClosed.withLock { closed in
+      guard !closed else { return true }
+      var byte: UInt8 = 0
+      let result = recv(descriptor, &byte, 1, MSG_PEEK | MSG_DONTWAIT)
+      if result == 0 { return true }
+      return result < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR
+    }
   }
 
   /// Opens a bound TCP connection to an IPv4 peer.

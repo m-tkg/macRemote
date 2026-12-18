@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import Security
 
 private enum KeychainOperation {
@@ -74,33 +75,25 @@ public final class KeychainIdentityStore: IdentityStoreProtocol {
 public final class MemoryIdentityStore: IdentityStoreProtocol {
   public static let shared = MemoryIdentityStore()
 
-  private let lock = NSLock()
-  private var values: [String: Data] = [:]
+  private let values = Mutex<[String: Data]>([:])
 
   public init() {}
 
   public func save(_ data: Data, service: String) throws {
-    lock.lock()
-    values[service] = data
-    lock.unlock()
+    values.withLock { $0[service] = data }
   }
 
   public func load(service: String) throws -> Data? {
-    lock.lock()
-    defer { lock.unlock() }
-    return values[service]
+    values.withLock { $0[service] }
   }
 
   public func delete(service: String) throws {
-    lock.lock()
-    values.removeValue(forKey: service)
-    lock.unlock()
+    _ = values.withLock { $0.removeValue(forKey: service) }
   }
 }
 
 public enum IdentityStoreProvider {
-  private static let lock = NSLock()
-  private static var testStore: IdentityStoreProtocol?
+  private static let testStore = Mutex<IdentityStoreProtocol?>(nil)
 
   public static var isTestHost: Bool {
     let environment = ProcessInfo.processInfo.environment
@@ -113,51 +106,44 @@ public enum IdentityStoreProvider {
   }
 
   public static var current: IdentityStoreProtocol {
-    lock.lock()
-    defer { lock.unlock() }
-    return testStore ?? (isTestHost ? MemoryIdentityStore.shared : KeychainIdentityStore.shared)
+    let installed: IdentityStoreProtocol? = testStore.withLock { $0 }
+    return installed ?? (isTestHost ? MemoryIdentityStore.shared : KeychainIdentityStore.shared)
   }
 
   public static func installTestStore(_ store: IdentityStoreProtocol) {
-    lock.lock()
-    testStore = store
-    lock.unlock()
+    testStore.withLock { $0 = store }
     KeychainAccessAudit.forbidAccess()
   }
 }
 
 public enum KeychainAccessAudit {
-  private static let lock = NSLock()
-  private static var count = 0
-  private static var forbidden = false
+  private struct State {
+    var count = 0
+    var forbidden = false
+  }
+
+  private static let state = Mutex(State())
 
   public static var attemptedCalls: Int {
-    lock.lock()
-    defer { lock.unlock() }
-    return count
+    state.withLock { $0.count }
   }
 
   public static func reset() {
-    lock.lock()
-    count = 0
-    lock.unlock()
+    state.withLock { $0.count = 0 }
   }
 
   fileprivate static func forbidAccess() {
-    lock.lock()
-    forbidden = true
-    lock.unlock()
+    state.withLock { $0.forbidden = true }
   }
 
   fileprivate static func checkAccess() throws {
-    lock.lock()
-    let shouldReject = IdentityStoreProvider.isTestHost || forbidden
-    guard shouldReject else {
-      lock.unlock()
-      return
+    let isTestHost = IdentityStoreProvider.isTestHost
+    let rejected = state.withLock { state in
+      guard isTestHost || state.forbidden else { return false }
+      state.count += 1
+      return true
     }
-    count += 1
-    lock.unlock()
+    guard rejected else { return }
     throw NSError(
       domain: "MacRemote.Keychain", code: 1,
       userInfo: [NSLocalizedDescriptionKey: "Keychain access attempted from a test host"])

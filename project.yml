@@ -59,7 +59,7 @@ targets:
         INFOPLIST_KEY_NSLocalNetworkUsageDescription: "Find and connect to macRemote on your local network."
         INFOPLIST_KEY_NSAudioCaptureUsageDescription: "macRemote plays the Secondary Mac's audio on the Main Mac."
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.utilities
-        MARKETING_VERSION: 0.3.1
+        MARKETING_VERSION: 0.3.2
         CURRENT_PROJECT_VERSION: 1
   MacRemoteVirtualDisplay:
     configFiles:

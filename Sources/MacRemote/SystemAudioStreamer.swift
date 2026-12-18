@@ -3,6 +3,7 @@ import CoreAudio
 import Foundation
 import MacRemoteCore
 import OSLog
+import Synchronization
 
 /// Sends everything Secondary plays to Main, and keeps it from playing on Secondary.
 ///
@@ -25,14 +26,16 @@ final class SystemAudioStreamer {
     commonFormat: .pcmFormatFloat32, sampleRate: Double(AudioPacket.sampleRate),
     channels: AVAudioChannelCount(AudioPacket.channelCount), interleaved: true)!
 
-  private let lock = NSLock()
-  private var stopped = false
-  private var pendingSends = 0
+  private struct State {
+    var stopped = false
+    var pendingSends = 0
+    // Created in `start`, destroyed in `stop`.
+    var tapID = AudioObjectID(kAudioObjectUnknown)
+    var aggregateID = AudioObjectID(kAudioObjectUnknown)
+    var ioProcID: AudioDeviceIOProcID?
+  }
 
-  // Created in `start`, destroyed in `stop`.
-  private var tapID = AudioObjectID(kAudioObjectUnknown)
-  private var aggregateID = AudioObjectID(kAudioObjectUnknown)
-  private var ioProcID: AudioDeviceIOProcID?
+  private let state = Mutex(State())
 
   // Confined to `queue`.
   private var inputFormat: AVAudioFormat?
@@ -59,15 +62,15 @@ final class SystemAudioStreamer {
 
   /// Stops reading the tap and releases it; Secondary's output plays normally again.
   func stop() {
-    lock.lock()
-    stopped = true
-    let aggregateID = self.aggregateID
-    let ioProcID = self.ioProcID
-    let tapID = self.tapID
-    self.aggregateID = AudioObjectID(kAudioObjectUnknown)
-    self.ioProcID = nil
-    self.tapID = AudioObjectID(kAudioObjectUnknown)
-    lock.unlock()
+    let (aggregateID, ioProcID, tapID) = state.withLock { state in
+      state.stopped = true
+      defer {
+        state.aggregateID = AudioObjectID(kAudioObjectUnknown)
+        state.ioProcID = nil
+        state.tapID = AudioObjectID(kAudioObjectUnknown)
+      }
+      return (state.aggregateID, state.ioProcID, state.tapID)
+    }
 
     if aggregateID != AudioObjectID(kAudioObjectUnknown) {
       if let ioProcID {
@@ -90,9 +93,7 @@ final class SystemAudioStreamer {
 
     var tapID = AudioObjectID(kAudioObjectUnknown)
     try Self.check(AudioHardwareCreateProcessTap(description, &tapID), "create process tap")
-    lock.lock()
-    self.tapID = tapID
-    lock.unlock()
+    state.withLock { $0.tapID = tapID }
 
     var streamDescription = try Self.tapFormat(tapID)
     guard let inputFormat = AVAudioFormat(streamDescription: &streamDescription),
@@ -122,9 +123,7 @@ final class SystemAudioStreamer {
     try Self.check(
       AudioHardwareCreateAggregateDevice(aggregate as CFDictionary, &aggregateID),
       "create aggregate device")
-    lock.lock()
-    self.aggregateID = aggregateID
-    lock.unlock()
+    state.withLock { $0.aggregateID = aggregateID }
 
     var ioProcID: AudioDeviceIOProcID?
     try Self.check(
@@ -132,23 +131,22 @@ final class SystemAudioStreamer {
         [weak self] _, inputData, _, _, _ in
         self?.capture(inputData, format: inputFormat)
       }, "create IO proc")
-    lock.lock()
-    self.ioProcID = ioProcID
-    let stoppedMeanwhile = stopped
-    lock.unlock()
+    let stoppedMeanwhile = state.withLock { state in
+      state.ioProcID = ioProcID
+      return state.stopped
+    }
     guard !stoppedMeanwhile else { return }
     try Self.check(AudioDeviceStart(aggregateID, ioProcID), "start aggregate device")
   }
 
   /// Runs on the Core Audio IO thread: copies the input and hands it to `queue`.
   private func capture(_ inputData: UnsafePointer<AudioBufferList>, format: AVAudioFormat) {
-    lock.lock()
-    guard !stopped, pendingSends < Self.maximumPendingSends else {
-      lock.unlock()
-      return
+    let accepted = state.withLock { state in
+      guard !state.stopped, state.pendingSends < Self.maximumPendingSends else { return false }
+      state.pendingSends += 1
+      return true
     }
-    pendingSends += 1
-    lock.unlock()
+    guard accepted else { return }
 
     let input = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inputData))
     let bytesPerFrame = Int(format.streamDescription.pointee.mBytesPerFrame)
@@ -174,9 +172,7 @@ final class SystemAudioStreamer {
   }
 
   private func finishSend() {
-    lock.lock()
-    pendingSends -= 1
-    lock.unlock()
+    state.withLock { $0.pendingSends -= 1 }
   }
 
   /// Runs on `queue`.
@@ -190,10 +186,7 @@ final class SystemAudioStreamer {
       let packets = try AudioPacket.packets(startingSequence: nextSequence, pcmData: pcm)
       nextSequence &+= UInt64(packets.count)
       for packet in packets {
-        lock.lock()
-        let isStopped = stopped
-        lock.unlock()
-        guard !isStopped else { return }
+        guard !state.withLock({ $0.stopped }) else { return }
         try connection.send(.audio, packet.encoded)
       }
     } catch {

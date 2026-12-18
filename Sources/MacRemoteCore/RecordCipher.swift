@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import Synchronization
 
 /// Identifies the payload type inside an encrypted record.
 public enum RecordChannel: UInt8 {
@@ -28,10 +29,10 @@ public final class RecordCipher {
   public static let maximumPayloadBytes = maximumPlaintextBytes - 1
   private let sendKey: SymmetricKey
   private let receiveKey: SymmetricKey
-  private var sendCount: UInt64 = 0
-  private var receiveCount: UInt64 = 0
-  private let sendLock = NSLock()
-  private let receiveLock = NSLock()
+  /// Records sealed so far; also the next send nonce.
+  private let sendCount = Mutex<UInt64>(0)
+  /// Records opened so far; also the next expected receive nonce.
+  private let receiveCount = Mutex<UInt64>(0)
 
   /// Creates a cipher with independent 32-byte directional keys.
   public init(sendKey: Data, receiveKey: Data) {
@@ -41,16 +42,17 @@ public final class RecordCipher {
 
   /// Encrypts a channel and payload into a length-prefixed record.
   public func seal(channel: RecordChannel, payload: Data) throws -> Data {
-    sendLock.lock()
-    defer { sendLock.unlock() }
     guard payload.count <= Self.maximumPayloadBytes else {
       throw RemoteError.invalidRecord
     }
 
     var plaintext = Data([channel.rawValue])
     plaintext.append(payload)
-    let box = try AES.GCM.seal(plaintext, using: sendKey, nonce: nonce(sendCount))
-    sendCount &+= 1
+    let box = try sendCount.withLock { count in
+      let box = try AES.GCM.seal(plaintext, using: sendKey, nonce: nonce(count))
+      count &+= 1
+      return box
+    }
 
     var record = Data()
     record.appendBE(UInt32(box.ciphertext.count + box.tag.count))
@@ -61,9 +63,6 @@ public final class RecordCipher {
 
   /// Decrypts a record and rejects invalid lengths, channels, or authentication tags.
   public func open(_ data: Data) throws -> (RecordChannel, Data) {
-    receiveLock.lock()
-    defer { receiveLock.unlock() }
-
     guard data.count >= 21, data.count <= Self.maximumPlaintextBytes + 20 else {
       throw RemoteError.invalidRecord
     }
@@ -82,16 +81,19 @@ public final class RecordCipher {
     let recordStart = data.startIndex
     let ciphertext = data[(recordStart + 4)..<(recordStart + tagStart)]
     let tag = data[(recordStart + tagStart)..<data.endIndex]
-    let box = try AES.GCM.SealedBox(
-      nonce: nonce(receiveCount), ciphertext: ciphertext, tag: tag)
-    let plaintext = try AES.GCM.open(box, using: receiveKey)
-    guard let channelByte = plaintext.first,
-      let channel = RecordChannel(rawValue: channelByte)
-    else {
-      throw RemoteError.invalidRecord
+    // The counter advances only when a record authenticates, so a forged record cannot
+    // desynchronize the stream.
+    return try receiveCount.withLock { count in
+      let box = try AES.GCM.SealedBox(nonce: nonce(count), ciphertext: ciphertext, tag: tag)
+      let plaintext = try AES.GCM.open(box, using: receiveKey)
+      guard let channelByte = plaintext.first,
+        let channel = RecordChannel(rawValue: channelByte)
+      else {
+        throw RemoteError.invalidRecord
+      }
+      count &+= 1
+      return (channel, plaintext.dropFirst())
     }
-    receiveCount &+= 1
-    return (channel, plaintext.dropFirst())
   }
 
   private func nonce(_ counter: UInt64) -> AES.GCM.Nonce {

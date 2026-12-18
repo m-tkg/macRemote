@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import Synchronization
 
 struct ReceivedBeaconDatagram {
   let data: Data
@@ -12,9 +13,12 @@ public final class BeaconListener {
   private let descriptor: Int32
   private let wakePipe: (read: Int32, write: Int32)
   private let ownKey: Data?
-  private let closeLock = NSLock()
-  private var interfaces: [LinkInterface]
-  private var isClosed = false
+  private struct State {
+    var interfaces: [LinkInterface]
+    var isClosed = false
+  }
+
+  private let state: Mutex<State>
 
   /// Binds one UDP socket to all IPv4 interfaces and validates datagrams against current candidates.
   public convenience init(interface: LinkInterface, ownKey: Data? = nil, port: UInt16 = Discovery.port) throws {
@@ -58,13 +62,11 @@ public final class BeaconListener {
     descriptor = socket
     wakePipe = (wakeFDs[0], wakeFDs[1])
     self.ownKey = ownKey
-    self.interfaces = interfaces
+    self.state = Mutex(State(interfaces: interfaces))
   }
 
   public func updateInterfaces(_ interfaces: [LinkInterface]) {
-    closeLock.lock()
-    self.interfaces = interfaces
-    closeLock.unlock()
+    state.withLock { $0.interfaces = interfaces }
   }
 
   deinit {
@@ -85,16 +87,11 @@ public final class BeaconListener {
   {
     let deadline = ProcessInfo.processInfo.systemUptime + max(0, timeout)
     while true {
-      closeLock.lock()
-      let closed = isClosed
-      closeLock.unlock()
-      if closed { return nil }
+      if state.withLock({ $0.isClosed }) { return nil }
       let remaining = deadline - ProcessInfo.processInfo.systemUptime
       guard remaining > 0 else { return nil }
       guard let datagram = try receiveDatagram(timeout: remaining) else { return nil }
-      closeLock.lock()
-      let candidates = interfaces
-      closeLock.unlock()
+      let candidates = state.withLock { $0.interfaces }
       guard let interfaceName = Self.matchingInterfaceName(
         datagram, among: candidates), let interface = candidates.first(where: {
           $0.name == interfaceName
@@ -149,10 +146,7 @@ public final class BeaconListener {
             (socketEvents & Int16(POLLNVAL) != 0 ? EBADF : EIO)))
       }
       guard socketEvents & Int16(POLLIN) != 0 else { continue }
-      closeLock.lock()
-      let wasClosed = isClosed
-      closeLock.unlock()
-      if wasClosed { return nil }
+      if state.withLock({ $0.isClosed }) { return nil }
 
       var bytes = [UInt8](repeating: 0, count: 1025)
       var source = sockaddr_in()
@@ -245,12 +239,12 @@ public final class BeaconListener {
 
   /// Closes this listener's UDP descriptor once.
   public func close() {
-    closeLock.lock()
-    defer { closeLock.unlock() }
-    guard !isClosed else { return }
-    isClosed = true
-    var byte: UInt8 = 1
-    _ = write(wakePipe.write, &byte, 1)
+    state.withLock { state in
+      guard !state.isClosed else { return }
+      state.isClosed = true
+      var byte: UInt8 = 1
+      _ = write(wakePipe.write, &byte, 1)
+    }
   }
 }
 

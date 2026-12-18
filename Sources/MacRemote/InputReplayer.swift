@@ -1,6 +1,7 @@
 import AppKit
 import CoreGraphics
 import MacRemoteCore
+import Synchronization
 
 protocol CGEventPosting {
   func post(_ event: CGEvent)
@@ -12,7 +13,8 @@ struct SystemCGEventPoster: CGEventPosting {
 
 final class InputReplayer {
   private let poster: CGEventPosting
-  private let lock = NSRecursiveLock()
+  /// Guards the state below. Methods ending in `Locked` expect it held; nothing re-enters it.
+  private let lock = Mutex(())
   private var pressed = PressedInputState()
   private var displayID: CGDirectDisplayID = CGMainDisplayID()
   private var pixelWidth: UInt32 = 1
@@ -22,24 +24,26 @@ final class InputReplayer {
   init(poster: CGEventPosting = SystemCGEventPoster()) { self.poster = poster }
 
   func configure(displayID: CGDirectDisplayID, pixelWidth: UInt32, pixelHeight: UInt32) {
-    lock.lock()
-    defer { lock.unlock() }
-    self.displayID = displayID
-    self.pixelWidth = max(1, pixelWidth)
-    self.pixelHeight = max(1, pixelHeight)
-    isActive = true
+    lock.withLock { _ in
+      self.displayID = displayID
+      self.pixelWidth = max(1, pixelWidth)
+      self.pixelHeight = max(1, pixelHeight)
+      isActive = true
+    }
   }
 
   func suspend(timestamp: UInt64) {
-    lock.lock()
-    defer { lock.unlock() }
-    releaseAllLocked(timestamp: timestamp)
-    isActive = false
+    lock.withLock { _ in
+      releaseAllLocked(timestamp: timestamp)
+      isActive = false
+    }
   }
 
   func replay(_ input: InputEvent) throws {
-    lock.lock()
-    defer { lock.unlock() }
+    try lock.withLock { _ in try replayLocked(input) }
+  }
+
+  private func replayLocked(_ input: InputEvent) throws {
     guard isActive else { return }
     if case .allKeysUp = input {
       releaseAllLocked(timestamp: input.timestamp)
@@ -54,9 +58,7 @@ final class InputReplayer {
   }
 
   func releaseAll(timestamp: UInt64) {
-    lock.lock()
-    defer { lock.unlock() }
-    releaseAllLocked(timestamp: timestamp)
+    lock.withLock { _ in releaseAllLocked(timestamp: timestamp) }
   }
 
   private func releaseAllLocked(timestamp: UInt64) {

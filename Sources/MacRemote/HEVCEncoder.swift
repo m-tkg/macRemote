@@ -1,6 +1,7 @@
 import CoreMedia
 import CoreVideo
 import Foundation
+import Synchronization
 import MacRemoteCore
 import VideoToolbox
 
@@ -8,17 +9,19 @@ import VideoToolbox
 final class HEVCEncoder {
   fileprivate final class ResultBox {
     let semaphore = DispatchSemaphore(value: 0)
-    private let lock = NSLock()
-    private var result: Result<(Data, Bool), Error>?
-    func store(_ result: Result<(Data, Bool), Error>) { lock.lock(); self.result = result; lock.unlock(); semaphore.signal() }
-    func load() -> Result<(Data, Bool), Error>? { lock.lock(); defer { lock.unlock() }; return result }
+    private let result = Mutex<Result<(Data, Bool), Error>?>(nil)
+    func store(_ result: Result<(Data, Bool), Error>) {
+      self.result.withLock { $0 = result }
+      semaphore.signal()
+    }
+    func load() -> Result<(Data, Bool), Error>? { result.withLock { $0 } }
   }
 
   private(set) var width: Int
   private(set) var height: Int
   private let bitRate: Int
-  private var session: VTCompressionSession?
-  private let lifecycleLock = NSLock()
+  /// Nil once invalidated.
+  private let session = Mutex<VTCompressionSession?>(nil)
 
   init(width: Int, height: Int, bitRate: Int = 50_000_000) throws {
     self.width = width; self.height = height; self.bitRate = bitRate
@@ -33,7 +36,7 @@ final class HEVCEncoder {
       compressedDataAllocator: nil, outputCallback: hevcEncoderCallback,
       refcon: nil, compressionSessionOut: &created)
     guard status == noErr, let created else { throw NSError(domain: NSOSStatusErrorDomain, code: Int(status)) }
-    session = created
+    session.withLock { $0 = created }
     let properties: [(CFString, CFTypeRef)] = [
       (kVTCompressionPropertyKey_RealTime, kCFBooleanTrue),
       (kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse),
@@ -57,11 +60,15 @@ final class HEVCEncoder {
   deinit { invalidate() }
 
   func matches(width: Int, height: Int, bitRateMbps: Int) -> Bool {
-    self.width == width && self.height == height && bitRate == bitRateMbps * 1_000_000 && session != nil
+    self.width == width && self.height == height && bitRate == bitRateMbps * 1_000_000
+      && session.withLock { $0 != nil }
   }
 
   func invalidate() {
-    lifecycleLock.lock(); let old = session; session = nil; lifecycleLock.unlock()
+    let old = session.withLock { session in
+      defer { session = nil }
+      return session
+    }
     guard let old else { return }
     VTCompressionSessionCompleteFrames(old, untilPresentationTimeStamp: .invalid)
     VTCompressionSessionInvalidate(old)
@@ -69,7 +76,7 @@ final class HEVCEncoder {
 
   func encode(_ pixelBuffer: CVPixelBuffer, captureTimeNanoseconds: UInt64,
               forceKeyframe: Bool) throws -> (Data, Bool) {
-    lifecycleLock.lock(); let current = session; lifecycleLock.unlock()
+    let current = session.withLock { $0 }
     guard let current else { throw RemoteError.invalidRecord }
     let box = ResultBox()
     var flags = VTEncodeInfoFlags()

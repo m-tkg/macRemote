@@ -194,17 +194,10 @@ public enum ControlMessage: Equatable {
         p95Nanoseconds: readUInt64(bytes, at: 13))
     case 12:
       return .displayRequest(try DisplayRequest.decode(Data(bytes.dropFirst())))
-    case 13 where bytes.count <= 1026:
-      if bytes.count >= 2, bytes[1] == 0xFF {
-        guard let notice = try? JSONDecoder().decode(NoticePayload.self, from: Data(bytes.dropFirst(2))),
-          notice.arguments.count <= 16 else { throw RemoteError.invalidRecord }
-        return .notice(notice)
-      }
-      guard bytes.count <= 1025,
-        let legacyMessage = String(bytes: bytes.dropFirst(), encoding: .utf8) else {
-        throw RemoteError.invalidRecord
-      }
-      return .notice(NoticePayload(key: legacyMessage))
+    case 13 where bytes.count >= 2 && bytes.count <= 1026 && bytes[1] == 0xFF:
+      guard let notice = try? JSONDecoder().decode(NoticePayload.self, from: Data(bytes.dropFirst(2))),
+        notice.arguments.count <= 16 else { throw RemoteError.invalidRecord }
+      return .notice(notice)
     case 14:
       return .displayList(try DisplayList.decode(Data(bytes.dropFirst())))
     case 15:

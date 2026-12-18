@@ -2,6 +2,7 @@ import AVFoundation
 import Foundation
 import MacRemoteCore
 import OSLog
+import Synchronization
 
 /// Plays decoded 48 kHz stereo PCM packets on Main via AVAudioEngine and AudioJitterBuffer.
 final class AudioPlayer {
@@ -9,11 +10,14 @@ final class AudioPlayer {
   private let engineQueue = DispatchQueue(label: "com.mtkg.macRemote.audio-player")
   private let logger = Logger(subsystem: "com.mtkg.macRemote", category: "audio")
 
-  // Guarded by `stateLock`. Packets arrive on the receive thread, which only reads these.
-  private let stateLock = NSLock()
-  private var enabled = true
-  /// True from the first packet until `stop` or a failed start; at most one start is queued.
-  private var engineRequested = false
+  private struct State {
+    var enabled = true
+    /// True from the first packet until `stop` or a failed start; at most one start is queued.
+    var engineRequested = false
+  }
+
+  /// Packets arrive on the receive thread; the engine queue and the main thread change this.
+  private let state = Mutex(State())
 
   // Confined to `engineQueue`.
   private var engine: AVAudioEngine?
@@ -30,21 +34,17 @@ final class AudioPlayer {
   }
 
   func setEnabled(_ enabled: Bool) {
-    stateLock.lock()
-    self.enabled = enabled
-    stateLock.unlock()
+    state.withLock { $0.enabled = enabled }
     if !enabled { stop() }
   }
 
   func enqueue(_ packet: AudioPacket) {
-    stateLock.lock()
-    guard enabled else {
-      stateLock.unlock()
-      return
+    let shouldStart: Bool? = state.withLock { state in
+      guard state.enabled else { return nil }
+      defer { state.engineRequested = true }
+      return !state.engineRequested
     }
-    let shouldStart = !engineRequested
-    engineRequested = true
-    stateLock.unlock()
+    guard let shouldStart else { return }
 
     jitterBuffer.enqueue(packet)
     if shouldStart {
@@ -53,23 +53,17 @@ final class AudioPlayer {
   }
 
   func stop() {
-    stateLock.lock()
-    engineRequested = false
-    stateLock.unlock()
+    state.withLock { $0.engineRequested = false }
     jitterBuffer.reset()
     engineQueue.async { [weak self] in self?.stopEngine() }
   }
 
   private var shouldRun: Bool {
-    stateLock.lock()
-    defer { stateLock.unlock() }
-    return enabled && engineRequested
+    state.withLock { $0.enabled && $0.engineRequested }
   }
 
   private func markStartFailed() {
-    stateLock.lock()
-    engineRequested = false
-    stateLock.unlock()
+    state.withLock { $0.engineRequested = false }
   }
 
   private func startEngineIfNeeded() {

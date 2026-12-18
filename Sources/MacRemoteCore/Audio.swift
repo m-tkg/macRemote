@@ -1,5 +1,5 @@
 import Foundation
-import os
+import Synchronization
 
 /// One packet of 48 kHz stereo interleaved Float32 PCM audio sent on `RecordChannel.audio`.
 public struct AudioPacket: Equatable {
@@ -106,7 +106,7 @@ public struct AudioPacket: Equatable {
 }
 
 /// Fixed-capacity stereo Float32 ring buffer with priming delay, overflow drop, and silence fill.
-public final class AudioJitterBuffer: @unchecked Sendable {
+public final class AudioJitterBuffer: Sendable {
   public struct Stats: Equatable {
     public let bufferedFrames: Int
     public let droppedFrames: UInt64
@@ -114,17 +114,100 @@ public final class AudioJitterBuffer: @unchecked Sendable {
     public let isPriming: Bool
   }
 
+  private struct State {
+    let capacityFrames: Int
+    let targetDelayFrames: Int
+    var ring: [Float]
+    var headFrame = 0
+    var countFrames = 0
+    var priming: Bool
+    var lastSequence: UInt64?
+    var droppedFrames: UInt64 = 0
+    var underrunCount: UInt64 = 0
+
+    mutating func append(sequence: UInt64, frames: Int, bytes: UnsafeRawPointer) {
+      if let last = lastSequence, sequence <= last { return }
+      lastSequence = sequence
+
+      var sourceFrameStart = 0
+      var framesToCopy = frames
+      if framesToCopy >= capacityFrames {
+        let skippedFromPacket = framesToCopy - capacityFrames
+        droppedFrames += UInt64(countFrames + skippedFromPacket)
+        headFrame = 0
+        countFrames = 0
+        sourceFrameStart = skippedFromPacket
+        framesToCopy = capacityFrames
+      } else if countFrames + framesToCopy > capacityFrames {
+        let overflow = countFrames + framesToCopy - capacityFrames
+        headFrame = (headFrame + overflow) % capacityFrames
+        countFrames -= overflow
+        droppedFrames += UInt64(overflow)
+      }
+
+      let tailFrame = (headFrame + countFrames) % capacityFrames
+      let channels = AudioPacket.channelCount
+      for i in 0..<framesToCopy {
+        let sourceOffset = (sourceFrameStart + i) * AudioPacket.bytesPerFrame
+        let destination = ((tailFrame + i) % capacityFrames) * channels
+        let left = Float(
+          bitPattern: UInt32(
+            littleEndian: bytes.loadUnaligned(fromByteOffset: sourceOffset, as: UInt32.self)))
+        let right = Float(
+          bitPattern: UInt32(
+            littleEndian: bytes.loadUnaligned(fromByteOffset: sourceOffset + 4, as: UInt32.self)))
+        ring[destination] = left.isFinite ? left : 0
+        ring[destination + 1] = right.isFinite ? right : 0
+      }
+      countFrames += framesToCopy
+      if priming && countFrames >= targetDelayFrames {
+        priming = false
+      }
+    }
+
+    mutating func read(
+      frameCount: Int,
+      writeFrame: (Int, Float, Float) -> Void,
+      zeroRange: (Int, Int) -> Void
+    ) -> Int {
+      if priming {
+        if countFrames < targetDelayFrames {
+          zeroRange(0, frameCount)
+          return 0
+        }
+        priming = false
+      }
+      let framesToRead = min(frameCount, countFrames)
+      let channels = AudioPacket.channelCount
+      for i in 0..<framesToRead {
+        let source = ((headFrame + i) % capacityFrames) * channels
+        writeFrame(i, ring[source], ring[source + 1])
+      }
+      headFrame = (headFrame + framesToRead) % capacityFrames
+      countFrames -= framesToRead
+      if framesToRead < frameCount {
+        zeroRange(framesToRead, frameCount)
+        underrunCount += 1
+        if targetDelayFrames > 0 {
+          priming = true
+        }
+      }
+      return framesToRead
+    }
+
+    mutating func reset(resetSequence: Bool) {
+      headFrame = 0
+      countFrames = 0
+      priming = targetDelayFrames > 0
+      if resetSequence {
+        lastSequence = nil
+      }
+    }
+  }
+
   public let capacityFrames: Int
   public let targetDelayFrames: Int
-
-  private let unfairLock: os_unfair_lock_t
-  private var ring: [Float]
-  private var headFrame = 0
-  private var countFrames = 0
-  private var priming: Bool
-  private var lastSequence: UInt64?
-  private var droppedFrames: UInt64 = 0
-  private var underrunCount: UInt64 = 0
+  private let state: Mutex<State>
 
   /// Default capacity is 80 ms (3,840 frames) with a 40 ms (1,920 frames) priming target at 48 kHz.
   public init(capacityFrames: Int = 3_840, targetDelayFrames: Int = 1_920) {
@@ -132,24 +215,21 @@ public final class AudioJitterBuffer: @unchecked Sendable {
     let clampedTarget = min(clampedCapacity, max(0, targetDelayFrames))
     self.capacityFrames = clampedCapacity
     self.targetDelayFrames = clampedTarget
-    self.priming = clampedTarget > 0
-    self.unfairLock = .allocate(capacity: 1)
-    self.unfairLock.initialize(to: os_unfair_lock())
-    self.ring = [Float](repeating: 0, count: clampedCapacity * AudioPacket.channelCount)
-  }
-
-  deinit {
-    unfairLock.deinitialize(count: 1)
-    unfairLock.deallocate()
+    self.state = Mutex(
+      State(
+        capacityFrames: clampedCapacity,
+        targetDelayFrames: clampedTarget,
+        ring: [Float](repeating: 0, count: clampedCapacity * AudioPacket.channelCount),
+        priming: clampedTarget > 0))
   }
 
   public var stats: Stats {
-    withUnfairLock {
+    state.withLock { state in
       Stats(
-        bufferedFrames: countFrames,
-        droppedFrames: droppedFrames,
-        underrunCount: underrunCount,
-        isPriming: priming)
+        bufferedFrames: state.countFrames,
+        droppedFrames: state.droppedFrames,
+        underrunCount: state.underrunCount,
+        isPriming: state.priming)
     }
   }
 
@@ -158,50 +238,11 @@ public final class AudioJitterBuffer: @unchecked Sendable {
     let incomingFrames = Int(packet.frameCount)
     guard incomingFrames > 0 else { return }
     packet.pcmData.withUnsafeBytes { rawBytes in
-      guard let baseAddress = rawBytes.baseAddress else { return }
-      let byteCount = rawBytes.count
-      withUnfairLock {
-        if let last = lastSequence, packet.sequence <= last {
-          return
-        }
-        lastSequence = packet.sequence
-        guard byteCount == incomingFrames * AudioPacket.bytesPerFrame else { return }
-
-        var sourceFrameStart = 0
-        var framesToCopy = incomingFrames
-        if framesToCopy >= capacityFrames {
-          let skippedFromPacket = framesToCopy - capacityFrames
-          droppedFrames += UInt64(countFrames + skippedFromPacket)
-          headFrame = 0
-          countFrames = 0
-          sourceFrameStart = skippedFromPacket
-          framesToCopy = capacityFrames
-        } else if countFrames + framesToCopy > capacityFrames {
-          let overflow = countFrames + framesToCopy - capacityFrames
-          headFrame = (headFrame + overflow) % capacityFrames
-          countFrames -= overflow
-          droppedFrames += UInt64(overflow)
-        }
-
-        let tailFrame = (headFrame + countFrames) % capacityFrames
-        let channels = AudioPacket.channelCount
-        for i in 0..<framesToCopy {
-          let srcByteOffset = (sourceFrameStart + i) * AudioPacket.bytesPerFrame
-          let dstFrame = (tailFrame + i) % capacityFrames
-          let dstSampleOffset = dstFrame * channels
-          let leftBits = baseAddress.loadUnaligned(
-            fromByteOffset: srcByteOffset, as: UInt32.self)
-          let rightBits = baseAddress.loadUnaligned(
-            fromByteOffset: srcByteOffset + 4, as: UInt32.self)
-          let left = Float(bitPattern: UInt32(littleEndian: leftBits))
-          let right = Float(bitPattern: UInt32(littleEndian: rightBits))
-          ring[dstSampleOffset] = left.isFinite ? left : 0
-          ring[dstSampleOffset + 1] = right.isFinite ? right : 0
-        }
-        countFrames += framesToCopy
-        if priming && countFrames >= targetDelayFrames {
-          priming = false
-        }
+      guard let baseAddress = rawBytes.baseAddress,
+        rawBytes.count == incomingFrames * AudioPacket.bytesPerFrame
+      else { return }
+      state.withLock {
+        $0.append(sequence: packet.sequence, frames: incomingFrames, bytes: baseAddress)
       }
     }
   }
@@ -211,18 +252,10 @@ public final class AudioJitterBuffer: @unchecked Sendable {
   public func readDeinterleaved(
     frameCount: Int, left: UnsafeMutablePointer<Float>, right: UnsafeMutablePointer<Float>
   ) -> Int {
-    readLocked(
-      frameCount: frameCount,
-      writeFrame: { index, l, r in
-        left[index] = l
-        right[index] = r
-      },
-      zeroRange: { start, end in
-        for i in start..<end {
-          left[i] = 0
-          right[i] = 0
-        }
-      })
+    guard frameCount > 0 else { return 0 }
+    return state.withLock { state in
+      Self.readDeinterleaved(&state, frameCount: frameCount, left: left, right: right)
+    }
   }
 
   /// Real-time variant of `readDeinterleaved`: never blocks on the lock. When the writer holds
@@ -232,43 +265,37 @@ public final class AudioJitterBuffer: @unchecked Sendable {
     frameCount: Int, left: UnsafeMutablePointer<Float>, right: UnsafeMutablePointer<Float>
   ) -> Int {
     guard frameCount > 0 else { return 0 }
-    guard os_unfair_lock_trylock(unfairLock) else {
+    let read = state.withLockIfAvailable { state in
+      Self.readDeinterleaved(&state, frameCount: frameCount, left: left, right: right)
+    }
+    guard let read else {
       left.update(repeating: 0, count: frameCount)
       right.update(repeating: 0, count: frameCount)
       return 0
     }
-    defer { os_unfair_lock_unlock(unfairLock) }
-    return readHoldingLock(
-      frameCount: frameCount,
-      writeFrame: { index, l, r in
-        left[index] = l
-        right[index] = r
-      },
-      zeroRange: { start, end in
-        for i in start..<end {
-          left[i] = 0
-          right[i] = 0
-        }
-      })
+    return read
   }
 
   /// Reads interleaved stereo frames into a caller-provided buffer, padding shortfalls with silence.
   @discardableResult
   public func readInterleaved(frameCount: Int, into output: UnsafeMutablePointer<Float>) -> Int {
-    readLocked(
-      frameCount: frameCount,
-      writeFrame: { index, l, r in
-        let base = index * AudioPacket.channelCount
-        output[base] = l
-        output[base + 1] = r
-      },
-      zeroRange: { start, end in
-        let sampleStart = start * AudioPacket.channelCount
-        let sampleEnd = end * AudioPacket.channelCount
-        for i in sampleStart..<sampleEnd {
-          output[i] = 0
-        }
-      })
+    guard frameCount > 0 else { return 0 }
+    return state.withLock { state in
+      state.read(
+        frameCount: frameCount,
+        writeFrame: { index, l, r in
+          let base = index * AudioPacket.channelCount
+          output[base] = l
+          output[base + 1] = r
+        },
+        zeroRange: { start, end in
+          let sampleStart = start * AudioPacket.channelCount
+          let sampleEnd = end * AudioPacket.channelCount
+          for i in sampleStart..<sampleEnd {
+            output[i] = 0
+          }
+        })
+    }
   }
 
   /// Convenience helper that returns interleaved stereo samples, padding shortfalls with silence.
@@ -285,61 +312,24 @@ public final class AudioJitterBuffer: @unchecked Sendable {
 
   /// Clears buffered audio and resets priming state.
   public func reset(resetSequence: Bool = true) {
-    withUnfairLock {
-      headFrame = 0
-      countFrames = 0
-      priming = targetDelayFrames > 0
-      if resetSequence {
-        lastSequence = nil
-      }
-    }
+    state.withLock { $0.reset(resetSequence: resetSequence) }
   }
 
-  private func withUnfairLock<T>(_ body: () -> T) -> T {
-    os_unfair_lock_lock(unfairLock)
-    defer { os_unfair_lock_unlock(unfairLock) }
-    return body()
-  }
-
-  private func readLocked(
-    frameCount: Int,
-    writeFrame: (Int, Float, Float) -> Void,
-    zeroRange: (Int, Int) -> Void
+  private static func readDeinterleaved(
+    _ state: inout State, frameCount: Int,
+    left: UnsafeMutablePointer<Float>, right: UnsafeMutablePointer<Float>
   ) -> Int {
-    guard frameCount > 0 else { return 0 }
-    return withUnfairLock {
-      readHoldingLock(frameCount: frameCount, writeFrame: writeFrame, zeroRange: zeroRange)
-    }
-  }
-
-  private func readHoldingLock(
-    frameCount: Int,
-    writeFrame: (Int, Float, Float) -> Void,
-    zeroRange: (Int, Int) -> Void
-  ) -> Int {
-    if priming {
-      if countFrames < targetDelayFrames {
-        zeroRange(0, frameCount)
-        return 0
-      }
-      priming = false
-    }
-    let framesToRead = min(frameCount, countFrames)
-    let channels = AudioPacket.channelCount
-    for i in 0..<framesToRead {
-      let srcFrame = (headFrame + i) % capacityFrames
-      let srcSample = srcFrame * channels
-      writeFrame(i, ring[srcSample], ring[srcSample + 1])
-    }
-    headFrame = (headFrame + framesToRead) % capacityFrames
-    countFrames -= framesToRead
-    if framesToRead < frameCount {
-      zeroRange(framesToRead, frameCount)
-      underrunCount += 1
-      if targetDelayFrames > 0 {
-        priming = true
-      }
-    }
-    return framesToRead
+    state.read(
+      frameCount: frameCount,
+      writeFrame: { index, l, r in
+        left[index] = l
+        right[index] = r
+      },
+      zeroRange: { start, end in
+        for i in start..<end {
+          left[i] = 0
+          right[i] = 0
+        }
+      })
   }
 }

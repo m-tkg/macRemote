@@ -6,6 +6,7 @@ import MacRemoteCore
 import MacRemoteVirtualDisplay
 import OSLog
 import ScreenCaptureKit
+import Synchronization
 
 final class ScreenCaptureSender: NSObject, SCStreamOutput, SCStreamDelegate {
   struct StatisticsSummary {
@@ -65,7 +66,8 @@ final class ScreenCaptureSender: NSObject, SCStreamOutput, SCStreamDelegate {
   private let sampleQueue = DispatchQueue(label: "com.mtkg.macRemote.capture.samples")
   private let processingQueue = DispatchQueue(label: "com.mtkg.macRemote.capture.encode")
   private let sendQueue = DispatchQueue(label: "com.mtkg.macRemote.capture.send")
-  private let lock = NSLock()
+  /// Guards the capture state shared between the sample, processing and caller threads.
+  private let lock = Mutex(())
   private let logger = Logger(subsystem: "com.mtkg.macRemote", category: "video")
 
   private var stream: SCStream?
@@ -126,11 +128,11 @@ final class ScreenCaptureSender: NSObject, SCStreamOutput, SCStreamDelegate {
   }
 
   func start() {
-    lock.lock()
-    guard !stopped, !started else {
-      lock.unlock()
-      return
-    }
+    lock.withLock { _ in startLocked() }
+  }
+
+  private func startLocked() {
+    guard !stopped, !started else { return }
     started = true
     startupTask = Task { [weak self] in
       guard let self else { return }
@@ -171,9 +173,7 @@ final class ScreenCaptureSender: NSObject, SCStreamOutput, SCStreamDelegate {
         let reportedRefresh = mode?.refreshRate ?? 0
         let refresh = reportedRefresh > 0 ? reportedRefresh : 60
         setCaptureScale(CGFloat(pixelWidth) / max(CGFloat(display.width), 1))
-        let legacyCadence = UserDefaults.standard.bool(forKey: "macRemoteLegacyCaptureCadence")
-        let timescale = CaptureCadence.minimumIntervalTimescale(
-          refreshHz: refresh, legacy: legacyCadence)
+        let timescale = CaptureCadence.minimumIntervalTimescale(refreshHz: refresh)
         configuration.minimumFrameInterval = CMTime(value: 1, timescale: timescale)
         configuration.queueDepth = 5
         let streamStart = try StreamStart(
@@ -182,7 +182,7 @@ final class ScreenCaptureSender: NSObject, SCStreamOutput, SCStreamDelegate {
           try connection.send(.control, ControlMessage.streamStart(streamStart).encoded)
         }
         self.logger.info(
-          "capture minimumFrameInterval=\(configuration.minimumFrameInterval.seconds, privacy: .public)s queueDepth=\(configuration.queueDepth, privacy: .public) legacyCadence=\(legacyCadence, privacy: .public) displayRefreshHz=\(refresh, privacy: .public) reportedRefreshHz=\(reportedRefresh, privacy: .public) pixelWidth=\(pixelWidth, privacy: .public) pixelHeight=\(pixelHeight, privacy: .public)"
+          "capture minimumFrameInterval=\(configuration.minimumFrameInterval.seconds, privacy: .public)s queueDepth=\(configuration.queueDepth, privacy: .public) displayRefreshHz=\(refresh, privacy: .public) reportedRefreshHz=\(reportedRefresh, privacy: .public) pixelWidth=\(pixelWidth, privacy: .public) pixelHeight=\(pixelHeight, privacy: .public)"
         )
 
         let stream = SCStream(filter: filter, configuration: configuration, delegate: self)
@@ -195,7 +195,6 @@ final class ScreenCaptureSender: NSObject, SCStreamOutput, SCStreamDelegate {
         if !isStoppedSnapshot { self.onFailure(error) }
       }
     }
-    lock.unlock()
   }
 
   func stop() {
@@ -221,43 +220,45 @@ final class ScreenCaptureSender: NSObject, SCStreamOutput, SCStreamDelegate {
     processingQueue.async { [weak self] in
       guard let self else { return }
       self.forceNextKeyframe = true
-      self.lock.lock()
-      if self.pendingFrame == nil, let last = self.lastCapturedFrame {
-        self.pendingFrame = CapturedFrame(pixelBuffer: last.pixelBuffer, dirtyRects: nil,
-          captureTime: DispatchTime.now().uptimeNanoseconds)
+      let shouldSchedule = self.lock.withLock { _ in
+        if self.pendingFrame == nil, let last = self.lastCapturedFrame {
+          self.pendingFrame = CapturedFrame(pixelBuffer: last.pixelBuffer, dirtyRects: nil,
+            captureTime: DispatchTime.now().uptimeNanoseconds)
+        }
+        let shouldSchedule = self.pendingFrame != nil && !self.workerScheduled
+        if shouldSchedule { self.workerScheduled = true }
+        return shouldSchedule
       }
-      let shouldSchedule = self.pendingFrame != nil && !self.workerScheduled
-      if shouldSchedule { self.workerScheduled = true }
-      self.lock.unlock()
       if shouldSchedule { self.processPendingIfPossible() }
     }
   }
 
   private func stopCapture(waiter: DispatchSemaphore?) {
-    lock.lock()
-    if let waiter {
-      if stopCleanupFinished {
-        lock.unlock()
-        waiter.signal()
-        return
-      }
-      stopWaiters.append(waiter)
+    enum StopStep {
+      case alreadyFinished
+      case alreadyStopping
+      case stopping(Task<Void, Never>?, SCStream?)
     }
-    guard !stopped else {
-      lock.unlock()
+    let step: StopStep = lock.withLock { _ in
+      if let waiter {
+        if stopCleanupFinished { return .alreadyFinished }
+        stopWaiters.append(waiter)
+      }
+      guard !stopped else { return .alreadyStopping }
+      stopped = true
+      let startTask = startupTask
+      startupTask = nil
+      diagnosticTimer?.cancel()
+      diagnosticTimer = nil
+      let activeStream = stream
+      stream = nil
+      pendingFrame = nil
+      return .stopping(startTask, activeStream)
+    }
+    guard case .stopping(let startTask, let activeStream) = step else {
+      if case .alreadyFinished = step { waiter?.signal() }
       return
     }
-    stopped = true
-    let startTask = startupTask
-    startupTask = nil
-    diagnosticTimer?.cancel()
-    diagnosticTimer = nil
-    let activeStream = stream
-    stream = nil
-    let pending = pendingFrame
-    pendingFrame = nil
-    lock.unlock()
-    _ = pending
     startTask?.cancel()
     Task {
       await startTask?.value
@@ -265,43 +266,35 @@ final class ScreenCaptureSender: NSObject, SCStreamOutput, SCStreamDelegate {
       self.processingQueue.sync {
         self.hevcEncoder?.invalidate()
         self.hevcEncoder = nil
-        self.lock.lock()
-        self.lastCapturedFrame = nil
-        self.lock.unlock()
+        self.lock.withLock { _ in self.lastCapturedFrame = nil }
       }
-      self.lock.lock()
-      self.stopCleanupFinished = true
-      let waiters = self.stopWaiters
-      self.stopWaiters.removeAll()
-      self.lock.unlock()
+      let waiters = self.lock.withLock { _ in
+        self.stopCleanupFinished = true
+        defer { self.stopWaiters.removeAll() }
+        return self.stopWaiters
+      }
       for waiter in waiters { waiter.signal() }
     }
   }
 
   private func installStreamIfRunning(_ stream: SCStream) -> Bool {
-    lock.lock()
-    defer { lock.unlock() }
-    guard !stopped else { return false }
-    self.stream = stream
-    return true
+    lock.withLock { _ in
+      guard !stopped else { return false }
+      self.stream = stream
+      return true
+    }
   }
 
   private var isStoppedSnapshot: Bool {
-    lock.lock()
-    defer { lock.unlock() }
-    return stopped
+    lock.withLock { _ in stopped }
   }
 
   private func setCaptureScale(_ scale: CGFloat) {
-    lock.lock()
-    captureScale = scale
-    lock.unlock()
+    lock.withLock { _ in captureScale = scale }
   }
 
   private var captureScaleSnapshot: CGFloat {
-    lock.lock()
-    defer { lock.unlock() }
-    return captureScale
+    lock.withLock { _ in captureScale }
   }
 
   func acknowledge(_ frame: UInt32) {
@@ -345,10 +338,8 @@ final class ScreenCaptureSender: NSObject, SCStreamOutput, SCStreamDelegate {
         sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]]
     let rawStatus = attachments?.first?[.status] as? Int
     let status = rawStatus.flatMap(SCFrameStatus.init(rawValue:))
-    lock.lock()
     let statusName = status.map { String(describing: $0) } ?? "missing"
-    statusCounts[statusName, default: 0] += 1
-    lock.unlock()
+    lock.withLock { _ in statusCounts[statusName, default: 0] += 1 }
     guard type == .screen,
       let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer)
     else { return }
@@ -365,59 +356,49 @@ final class ScreenCaptureSender: NSObject, SCStreamOutput, SCStreamDelegate {
       pixelBuffer: pixelBuffer,
       dirtyRects: dirtyRects,
       captureTime: DispatchTime.now().uptimeNanoseconds)
-    lock.lock()
-    guard !stopped else {
-      lock.unlock()
-      return
+    let shouldSchedule = lock.withLock { _ in
+      guard !stopped else { return false }
+      if let previous = pendingFrame {
+        replacedCount += 1
+        let merged = mergeDirtyRects(previous.dirtyRects, dirtyRects)
+        pendingFrame = CapturedFrame(
+          pixelBuffer: pixelBuffer, dirtyRects: merged, captureTime: frame.captureTime)
+      } else {
+        pendingFrame = frame
+      }
+      lastCapturedFrame = frame
+      defer { workerScheduled = true }
+      return !workerScheduled
     }
-    if let previous = pendingFrame {
-      replacedCount += 1
-      let merged = mergeDirtyRects(previous.dirtyRects, dirtyRects)
-      pendingFrame = CapturedFrame(
-        pixelBuffer: pixelBuffer, dirtyRects: merged, captureTime: frame.captureTime)
-      _ = previous
-    } else {
-      pendingFrame = frame
-    }
-    lastCapturedFrame = frame
-    let shouldSchedule = !workerScheduled
-    workerScheduled = true
-    lock.unlock()
     if shouldSchedule {
       processingQueue.async { [weak self] in self?.processPendingIfPossible() }
     }
   }
 
   func stream(_ stream: SCStream, didStopWithError error: Error) {
-    lock.lock()
-    let shouldReport = !stopped
-    lock.unlock()
+    let shouldReport = lock.withLock { _ in !stopped }
     if shouldReport { onFailure(error) }
   }
 
   private func processPendingIfPossible() {
-    lock.lock()
-    guard !stopped else {
-      lock.unlock()
-      return
+    let next: CapturedFrame? = lock.withLock { _ in
+      guard !stopped else { return nil }
+      guard flow.hasCapacity, let frame = pendingFrame else {
+        if pendingFrame != nil { retainedCount += 1 }
+        workerScheduled = false
+        return nil
+      }
+      pendingFrame = nil
+      return frame
     }
-    guard flow.hasCapacity, let frame = pendingFrame else {
-      if pendingFrame != nil { retainedCount += 1 }
-      workerScheduled = false
-      lock.unlock()
-      return
-    }
-    pendingFrame = nil
-    lock.unlock()
+    guard let next else { return }
 
-    process(frame)
-    lock.lock()
-    if pendingFrame == nil {
-      workerScheduled = false
-      lock.unlock()
-      return
+    process(next)
+    let hasMore = lock.withLock { _ in
+      if pendingFrame == nil { workerScheduled = false }
+      return pendingFrame != nil
     }
-    lock.unlock()
+    guard hasMore else { return }
     processingQueue.async { [weak self] in self?.processPendingIfPossible() }
   }
 
@@ -454,9 +435,7 @@ final class ScreenCaptureSender: NSObject, SCStreamOutput, SCStreamDelegate {
         compression: compression)
       let encodeDuration = DispatchTime.now().uptimeNanoseconds &- encodeStart
       guard !fragments.isEmpty else {
-        lock.lock()
-        unchangedCount += 1
-        lock.unlock()
+        lock.withLock { _ in unchangedCount += 1 }
         return
       }
       let number = nextFrame
@@ -478,9 +457,7 @@ final class ScreenCaptureSender: NSObject, SCStreamOutput, SCStreamDelegate {
           for fragment in fragments {
             try self.connection.send(.video, fragment.encoded)
           }
-          self.lock.lock()
-          self.sentCount += 1
-          self.lock.unlock()
+          self.lock.withLock { _ in self.sentCount += 1 }
         } catch {
           self.onFailure(error)
         }
@@ -523,7 +500,7 @@ final class ScreenCaptureSender: NSObject, SCStreamOutput, SCStreamDelegate {
         do {
           self.onBeforeVideoFrame(frame.captureTime)
           for fragment in fragments { try self.connection.send(.video, fragment.encoded) }
-          self.lock.lock(); self.sentCount += 1; self.lock.unlock()
+          self.lock.withLock { _ in self.sentCount += 1 }
         } catch { self.onFailure(error) }
       }
     } catch { onFailure(error) }
@@ -534,48 +511,43 @@ final class ScreenCaptureSender: NSObject, SCStreamOutput, SCStreamDelegate {
     timer.schedule(deadline: .now() + 1, repeating: 1)
     timer.setEventHandler { [weak self] in
       guard let self else { return }
-      self.lock.lock()
-      guard !self.stopped else {
-        self.lock.unlock()
-        return
+      let report: (String, Int, Int, Int, Int, Double)? = self.lock.withLock { _ in
+        guard !self.stopped else { return nil }
+        self.inFlightTotal += self.flow.inFlight.count
+        self.inFlightSamples += 1
+        self.diagnosticTicks += 1
+        guard self.diagnosticTicks >= 5 else { return nil }
+        let statuses = self.statusCounts.map { "\($0.key):\($0.value)" }.sorted().joined(
+          separator: ",")
+        let average =
+          self.inFlightSamples == 0 ? 0 : Double(self.inFlightTotal) / Double(self.inFlightSamples)
+        defer {
+          self.statusCounts.removeAll(keepingCapacity: true)
+          self.unchangedCount = 0
+          self.retainedCount = 0
+          self.replacedCount = 0
+          self.sentCount = 0
+          self.inFlightSamples = 0
+          self.inFlightTotal = 0
+          self.diagnosticTicks = 0
+        }
+        return (
+          statuses, self.unchangedCount, self.retainedCount, self.replacedCount,
+          self.sentCount, average
+        )
       }
-      self.inFlightTotal += self.flow.inFlight.count
-      self.inFlightSamples += 1
-      self.diagnosticTicks += 1
-      guard self.diagnosticTicks >= 5 else {
-        self.lock.unlock()
-        return
-      }
-      let statuses = self.statusCounts.map { "\($0.key):\($0.value)" }.sorted().joined(
-        separator: ",")
-      let unchanged = self.unchangedCount
-      let retained = self.retainedCount
-      let replaced = self.replacedCount
-      let sent = self.sentCount
-      let average =
-        self.inFlightSamples == 0 ? 0 : Double(self.inFlightTotal) / Double(self.inFlightSamples)
-      self.statusCounts.removeAll(keepingCapacity: true)
-      self.unchangedCount = 0
-      self.retainedCount = 0
-      self.replacedCount = 0
-      self.sentCount = 0
-      self.inFlightSamples = 0
-      self.inFlightTotal = 0
-      self.diagnosticTicks = 0
-      self.lock.unlock()
+      guard let (statuses, unchanged, retained, replaced, sent, average) = report else { return }
       self.logger.info(
         "capture5s status={\(statuses, privacy: .public)} unchanged=\(unchanged, privacy: .public) retained=\(retained, privacy: .public) replaced=\(replaced, privacy: .public) sent=\(sent, privacy: .public) inflight_average=\(average, privacy: .public)"
       )
     }
-    lock.lock()
-    guard !stopped else {
-      lock.unlock()
-      timer.cancel()
-      return
+    let installed = lock.withLock { _ in
+      guard !stopped else { return false }
+      diagnosticTimer = timer
+      timer.resume()
+      return true
     }
-    diagnosticTimer = timer
-    timer.resume()
-    lock.unlock()
+    if !installed { timer.cancel() }
   }
 
   private func mergeDirtyRects(_ old: [CGRect]?, _ new: [CGRect]?) -> [CGRect]? {

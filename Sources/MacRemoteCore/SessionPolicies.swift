@@ -114,9 +114,10 @@ public struct InputLatencyLedger {
 }
 
 public enum CaptureCadence {
-  public static func minimumIntervalTimescale(refreshHz: Double, legacy: Bool) -> Int32 {
+  /// Asks for frames at twice the display refresh rate, so no refresh is missed.
+  public static func minimumIntervalTimescale(refreshHz: Double) -> Int32 {
     let refresh = refreshHz.isFinite && refreshHz > 0 ? refreshHz : 60
-    return max(1, Int32((refresh * (legacy ? 1 : 2)).rounded()))
+    return max(1, Int32((refresh * 2).rounded()))
   }
 }
 

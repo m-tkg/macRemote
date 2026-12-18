@@ -293,6 +293,8 @@ final class CoreTests: MemoryStoreTestCase {
       try ControlMessage.decode(ControlMessage.displayRequest(request).encoded),
       .displayRequest(request))
     let notice = NoticePayload(key: "表示構成の変更に失敗しました（%@）", arguments: ["fallback理由"])
+    // Plain-text notices from protocol version 1 are no longer accepted.
+    XCTAssertThrowsError(try ControlMessage.decode(Data([13]) + Data("old notice".utf8)))
     XCTAssertEqual(try ControlMessage.decode(ControlMessage.notice(notice).encoded), .notice(notice))
     let longNotice = String(repeating: "é", count: 600)
     guard
@@ -600,8 +602,7 @@ final class CoreTests: MemoryStoreTestCase {
     XCTAssertFalse(ledger.recordApplied(sequence: 3))
     ledger.reset()
     XCTAssertEqual(ledger.sampleCount, 0)
-    XCTAssertEqual(CaptureCadence.minimumIntervalTimescale(refreshHz: 60, legacy: false), 120)
-    XCTAssertEqual(CaptureCadence.minimumIntervalTimescale(refreshHz: 60, legacy: true), 60)
+    XCTAssertEqual(CaptureCadence.minimumIntervalTimescale(refreshHz: 60), 120)
     let owner = Data([1, 2, 3])
     let request = try DisplayRequest(width: 640, height: 480, scale: 1, refreshRate: 60)
     let differentRequest = try DisplayRequest(width: 800, height: 600, scale: 1, refreshRate: 60)

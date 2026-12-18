@@ -4,24 +4,20 @@ import Darwin
 import Foundation
 import MacRemoteCore
 import MacRemoteVirtualDisplay
+import Synchronization
 
 private let identityService = "com.mtkg.macRemote.identity"
 private let identityStore = IdentityStoreProvider.current
 private final class SignalState {
-  private let lock = NSLock()
   private let semaphore = DispatchSemaphore(value: 0)
-  private var signaled = false
+  private let signaled = Mutex(false)
 
   var isSignaled: Bool {
-    lock.lock()
-    defer { lock.unlock() }
-    return signaled
+    signaled.withLock { $0 }
   }
 
   func markSignaled() {
-    lock.lock()
-    signaled = true
-    lock.unlock()
+    signaled.withLock { $0 = true }
     semaphore.signal()
   }
 
@@ -124,19 +120,14 @@ private func runVirtualDisplay(_ arguments: [String]) throws {
 }
 
 private final class PeerNameCache {
-  private let lock = NSLock()
-  private var namesByPublicKey: [Data: String] = [:]
+  private let namesByPublicKey = Mutex<[Data: String]>([:])
 
   func update(publicKey: Data, name: String) {
-    lock.lock()
-    defer { lock.unlock() }
-    namesByPublicKey[publicKey] = name
+    namesByPublicKey.withLock { $0[publicKey] = name }
   }
 
   func name(for publicKey: Data) -> String? {
-    lock.lock()
-    defer { lock.unlock() }
-    return namesByPublicKey[publicKey]
+    namesByPublicKey.withLock { $0[publicKey] }
   }
 }
 

@@ -1,6 +1,7 @@
 import AppKit
 import IOSurface
 import MacRemoteCore
+import Synchronization
 import SwiftUI
 
 struct RemoteDisplaySurface: NSViewRepresentable {
@@ -59,8 +60,8 @@ final class RemoteSurfacePresenter {
   private weak var view: SurfaceView?
   private var lastSurface: IOSurface?
   private var lastPixelBuffer: CVPixelBuffer?
-  private let generationLock = NSLock()
-  private var generation = SurfaceGeneration()
+  /// Read on decode threads, changed on the main thread.
+  private let generation = Mutex(SurfaceGeneration())
 
   func attach(_ view: SurfaceView) {
     guard Thread.isMainThread else {
@@ -80,14 +81,10 @@ final class RemoteSurfacePresenter {
 
   func display(_ surface: IOSurface, retaining pixelBuffer: CVPixelBuffer? = nil,
                onApplied: @escaping () -> Void) {
-    generationLock.lock()
-    let displayGeneration = generation.value
-    generationLock.unlock()
+    let displayGeneration = generation.withLock { $0.value }
     DispatchQueue.main.async { [weak self] in
       guard let self else { return }
-      self.generationLock.lock()
-      let isCurrent = self.generation.accepts(displayGeneration)
-      self.generationLock.unlock()
+      let isCurrent = self.generation.withLock { $0.accepts(displayGeneration) }
       guard isCurrent else { return }
       self.lastSurface = surface
       self.lastPixelBuffer = pixelBuffer
@@ -104,9 +101,7 @@ final class RemoteSurfacePresenter {
       DispatchQueue.main.async { [weak self] in self?.clear() }
       return
     }
-    generationLock.lock()
-    generation.invalidate()
-    generationLock.unlock()
+    generation.withLock { $0.invalidate() }
     lastSurface = nil
     lastPixelBuffer = nil
     view?.display(nil, onApplied: {})

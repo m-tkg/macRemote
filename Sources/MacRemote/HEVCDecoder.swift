@@ -2,6 +2,7 @@ import CoreMedia
 import CoreGraphics
 import CoreVideo
 import Foundation
+import Synchronization
 import IOSurface
 import MacRemoteCore
 import VideoToolbox
@@ -13,18 +14,17 @@ struct DecodedHEVCFrame {
 
 final class HEVCDecoder {
   fileprivate final class ResultBox {
-    private let lock = NSLock()
     let semaphore = DispatchSemaphore(value: 0)
-    private var result: (OSStatus, CVPixelBuffer?)?
+    private let result = Mutex<(OSStatus, CVPixelBuffer?)?>(nil)
     func store(_ status: OSStatus, _ pixelBuffer: CVPixelBuffer?) {
-      lock.lock(); result = (status, pixelBuffer); lock.unlock(); semaphore.signal()
+      result.withLock { $0 = (status, pixelBuffer) }
+      semaphore.signal()
     }
-    func load() -> (OSStatus, CVPixelBuffer?)? {
-      lock.lock(); defer { lock.unlock() }; return result
-    }
+    func load() -> (OSStatus, CVPixelBuffer?)? { result.withLock { $0 } }
   }
 
-  private let lock = NSRecursiveLock()
+  /// Guards the session, format description and parameter sets; held for a whole decode.
+  private let lock = Mutex(())
   private var session: VTDecompressionSession?
   private var formatDescription: CMFormatDescription?
   private var parameterSets: [Data] = []
@@ -35,9 +35,7 @@ final class HEVCDecoder {
   deinit { invalidate() }
 
   func invalidate() {
-    lock.lock()
-    invalidateLocked()
-    lock.unlock()
+    lock.withLock { _ in invalidateLocked() }
   }
 
   private func invalidateLocked() {
@@ -52,8 +50,10 @@ final class HEVCDecoder {
   }
 
   func decode(_ bytes: Data, isKeyframe: Bool) throws -> DecodedHEVCFrame {
-    lock.lock()
-    defer { lock.unlock() }
+    try lock.withLock { _ in try decodeLocked(bytes, isKeyframe: isKeyframe) }
+  }
+
+  private func decodeLocked(_ bytes: Data, isKeyframe: Bool) throws -> DecodedHEVCFrame {
     let nals = try Self.nalUnits(bytes)
     let sets = [32, 33, 34].compactMap { type in nals.first(where: { Self.nalType($0) == type }) }
     if isKeyframe, sets.count == 3, sets != parameterSets { invalidateLocked() }

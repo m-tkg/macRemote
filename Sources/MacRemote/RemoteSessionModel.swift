@@ -8,6 +8,7 @@ import MacRemoteVirtualDisplay
 import OSLog
 import ScreenCaptureKit
 import SwiftUI
+import Synchronization
 
 struct DiscoveredPeer: Identifiable, Equatable {
   let name: String
@@ -27,19 +28,14 @@ private struct PeerObservation {
 }
 
 private final class DisplayResultBox {
-  private let lock = NSLock()
-  private var result: Result<SCDisplay, Error>?
+  private let result = Mutex<Result<SCDisplay, Error>?>(nil)
 
   func store(_ result: Result<SCDisplay, Error>) {
-    lock.lock()
-    self.result = result
-    lock.unlock()
+    self.result.withLock { $0 = result }
   }
 
   func load() -> Result<SCDisplay, Error>? {
-    lock.lock()
-    defer { lock.unlock() }
-    return result
+    result.withLock { $0 }
   }
 }
 
@@ -54,135 +50,119 @@ private struct PeerRequestedDisconnect: LocalizedError {
 }
 
 private final class ConnectionHeartbeat {
-  private let lock = NSLock()
-  private var tracker = HeartbeatTracker(clock: { DispatchTime.now().uptimeNanoseconds })
-  private var pingInFlight = false
+  private struct State {
+    var tracker = HeartbeatTracker(clock: { DispatchTime.now().uptimeNanoseconds })
+    var pingInFlight = false
+  }
+
+  private let state = Mutex(State())
+
   func start() {
-    lock.lock()
-    tracker.start()
-    lock.unlock()
+    state.withLock { $0.tracker.start() }
   }
   func received() {
-    lock.lock()
-    tracker.received()
-    lock.unlock()
+    state.withLock { $0.tracker.received() }
   }
   var timedOut: Bool {
-    lock.lock()
-    let result = tracker.isTimedOut()
-    lock.unlock()
-    return result
+    state.withLock { $0.tracker.isTimedOut() }
   }
   func beginPing() -> Bool {
-    lock.lock()
-    defer { lock.unlock() }
-    guard !pingInFlight else { return false }
-    pingInFlight = true
-    return true
+    state.withLock { state in
+      guard !state.pingInFlight else { return false }
+      state.pingInFlight = true
+      return true
+    }
   }
   func finishPing() {
-    lock.lock()
-    pingInFlight = false
-    lock.unlock()
+    state.withLock { $0.pingInFlight = false }
   }
 }
 
 private final class ResultBox<Value> {
-  private let lock = NSLock()
-  private var result: Result<Value, Error>?
+  private let result = Mutex<Result<Value, Error>?>(nil)
 
   func store(_ result: Result<Value, Error>) {
-    lock.lock()
-    self.result = result
-    lock.unlock()
+    self.result.withLock { $0 = result }
   }
 
   func load() -> Result<Value, Error>? {
-    lock.lock()
-    defer { lock.unlock() }
-    return result
+    result.withLock { $0 }
   }
 }
 
 private final class SecondaryCaptureState {
-  private let lock = NSLock()
-  private var selectionState: DisplaySelectionState
-  private var appliedSelection: DisplaySelection
-  private var sender: ScreenCaptureSender
-  private var compression: TileCompression = .none
-  private var bitRateMbps = 50
-  private var maximumInFlight = 3
+  private struct State {
+    var selectionState: DisplaySelectionState
+    var appliedSelection: DisplaySelection
+    var sender: ScreenCaptureSender
+    var compression: TileCompression
+    var bitRateMbps: Int
+    var maximumInFlight: Int
+  }
+
+  private let state: Mutex<State>
 
   init(selection: DisplaySelection, sender: ScreenCaptureSender, compression: TileCompression,
        bitRateMbps: Int, maximumInFlight: Int) {
-    selectionState = DisplaySelectionState(selection: selection)
-    appliedSelection = selection
-    self.sender = sender
-    self.compression = compression
-    self.bitRateMbps = bitRateMbps
-    self.maximumInFlight = maximumInFlight
+    state = Mutex(
+      State(
+        selectionState: DisplaySelectionState(selection: selection),
+        appliedSelection: selection,
+        sender: sender,
+        compression: compression,
+        bitRateMbps: bitRateMbps,
+        maximumInFlight: maximumInFlight))
   }
 
   func request(_ selection: DisplaySelection, list: DisplayList) -> UInt64 {
-    lock.lock()
-    defer { lock.unlock() }
-    _ = selectionState.choose(selection, from: list)
-    return selectionState.revision
+    state.withLock { state in
+      _ = state.selectionState.choose(selection, from: list)
+      return state.selectionState.revision
+    }
   }
 
   func snapshot() -> (DisplaySelection?, UInt64) {
-    lock.lock()
-    defer { lock.unlock() }
-    return (selectionState.selection, selectionState.revision)
+    state.withLock { ($0.selectionState.selection, $0.selectionState.revision) }
   }
 
   func accepts(_ revision: UInt64) -> Bool {
-    lock.lock()
-    defer { lock.unlock() }
-    return selectionState.accepts(revision: revision)
+    state.withLock { $0.selectionState.accepts(revision: revision) }
   }
 
   func hasPendingSelection() -> Bool {
-    lock.lock(); defer { lock.unlock() }
-    return selectionState.selection != appliedSelection
+    state.withLock { $0.selectionState.selection != $0.appliedSelection }
   }
 
   func markApplied(_ selection: DisplaySelection) {
-    lock.lock(); appliedSelection = selection; lock.unlock()
+    state.withLock { $0.appliedSelection = selection }
   }
 
   func senderSnapshot() -> ScreenCaptureSender {
-    lock.lock()
-    defer { lock.unlock() }
-    return sender
+    state.withLock { $0.sender }
   }
 
   func setCompression(_ value: TileCompression, bitRateMbps: Int, maximumInFlight: Int) {
-    lock.lock()
-    compression = value
-    self.bitRateMbps = bitRateMbps
-    self.maximumInFlight = maximumInFlight
-    lock.unlock()
+    state.withLock { state in
+      state.compression = value
+      state.bitRateMbps = bitRateMbps
+      state.maximumInFlight = maximumInFlight
+    }
   }
 
   func compressionSnapshot() -> TileCompression {
-    lock.lock()
-    defer { lock.unlock() }
-    return compression
+    state.withLock { $0.compression }
   }
 
   func bitRateSnapshot() -> Int {
-    lock.lock(); defer { lock.unlock() }; return bitRateMbps
+    state.withLock { $0.bitRateMbps }
   }
 
   func maximumInFlightSnapshot() -> Int {
-    lock.lock(); defer { lock.unlock() }; return maximumInFlight
+    state.withLock { $0.maximumInFlight }
   }
 
   func replaceSender(_ sender: ScreenCaptureSender) {
-    lock.lock()
-    self.sender = sender
-    lock.unlock()
+    state.withLock { $0.sender = sender }
   }
 
   func acknowledge(_ frame: UInt32) {
@@ -197,43 +177,46 @@ private final class DisplayReconfigurationMonitor {
       .takeUnretainedValue().scheduleUpdate()
   }
 
-  private let lock = NSLock()
+  private struct State {
+    var lastList: DisplayList
+    var workItem: DispatchWorkItem?
+    var registered = false
+  }
+
   private let connection: RecordConnection
   private let isActive: () -> Bool
   private let makeList: () -> DisplayList?
-  private var lastList: DisplayList
-  private var workItem: DispatchWorkItem?
-  private var registered = false
+  private let state: Mutex<State>
 
   init(
     connection: RecordConnection, initialList: DisplayList,
     isActive: @escaping () -> Bool, makeList: @escaping () -> DisplayList?
   ) {
     self.connection = connection
-    lastList = initialList
+    state = Mutex(State(lastList: initialList))
     self.isActive = isActive
     self.makeList = makeList
   }
 
   func start() {
-    lock.lock()
-    guard !registered else {
-      lock.unlock()
-      return
+    let alreadyRegistered = state.withLock { state in
+      defer { state.registered = true }
+      return state.registered
     }
-    registered = true
-    lock.unlock()
+    guard !alreadyRegistered else { return }
     let context = Unmanaged.passUnretained(self).toOpaque()
     CGDisplayRegisterReconfigurationCallback(Self.callback, context)
   }
 
   func stop() {
-    lock.lock()
-    let shouldUnregister = registered
-    registered = false
-    workItem?.cancel()
-    workItem = nil
-    lock.unlock()
+    let shouldUnregister = state.withLock { state in
+      defer {
+        state.registered = false
+        state.workItem?.cancel()
+        state.workItem = nil
+      }
+      return state.registered
+    }
     if shouldUnregister {
       CGDisplayRemoveReconfigurationCallback(
         Self.callback, Unmanaged.passUnretained(self).toOpaque())
@@ -241,29 +224,27 @@ private final class DisplayReconfigurationMonitor {
   }
 
   private func scheduleUpdate() {
-    lock.lock()
-    guard registered else {
-      lock.unlock()
-      return
+    let item: DispatchWorkItem? = state.withLock { state in
+      guard state.registered else { return nil }
+      state.workItem?.cancel()
+      let item = DispatchWorkItem { [weak self] in self?.sendUpdate() }
+      state.workItem = item
+      return item
     }
-    workItem?.cancel()
-    let item = DispatchWorkItem { [weak self] in self?.sendUpdate() }
-    workItem = item
-    lock.unlock()
+    guard let item else { return }
     DispatchQueue.global(qos: .utility).asyncAfter(
       deadline: .now() + .milliseconds(250), execute: item)
   }
 
   private func sendUpdate() {
     guard isActive(), let list = makeList() else { return }
-    lock.lock()
-    guard registered, list != lastList else {
-      lock.unlock()
-      return
+    let changed = state.withLock { state in
+      guard state.registered, list != state.lastList else { return false }
+      state.lastList = list
+      state.workItem = nil
+      return true
     }
-    lastList = list
-    workItem = nil
-    lock.unlock()
+    guard changed else { return }
     try? connection.send(.control, ControlMessage.displayList(list).encoded)
   }
 }
@@ -331,14 +312,14 @@ final class RemoteSessionModel: ObservableObject {
     label: "com.mtkg.macRemote.connections", qos: .userInitiated, attributes: .concurrent)
   private let sendQueue = DispatchQueue(label: "com.mtkg.macRemote.send", qos: .userInitiated)
   private let displayQueue = DispatchQueue(label: "com.mtkg.macRemote.display", qos: .userInitiated)
-  private let stateLock = NSLock()
-  private let approvalLock = NSLock()
-  private let peerLock = NSLock()
-  private let permissionLock = NSLock()
-  private let explorationLock = NSLock()
-  private let inputQueueLock = NSLock()
-  private let inputMetricsLock = NSLock()
-  private let pendingInputSequenceLock = NSLock()
+  private let stateLock = Mutex(())
+  private let approvalLock = Mutex(())
+  private let peerLock = Mutex(())
+  private let permissionLock = Mutex(())
+  private let explorationLock = Mutex(())
+  private let inputQueueLock = Mutex(())
+  private let inputMetricsLock = Mutex(())
+  private let pendingInputSequenceLock = Mutex(())
   private var inputQueue: [QueuedInputEvent] = []
   private var inputQueueGeneration: UInt64 = 0
   private var inputDrainScheduled = false
@@ -419,7 +400,7 @@ final class RemoteSessionModel: ObservableObject {
   private var audioSharingSnapshot = true
   /// Secondary's audio tap for the current session. Guarded by `secondaryAudioLock`.
   private var secondaryAudio: SystemAudioStreamer?
-  private let secondaryAudioLock = NSLock()
+  private let secondaryAudioLock = Mutex(())
 
   init(
     identityService: String = "com.mtkg.macRemote.identity",
@@ -495,10 +476,10 @@ final class RemoteSessionModel: ObservableObject {
     interfaceInventoryQueue.async { [weak self] in
       guard let self else { return }
       let candidates = self.interfaceCandidateResolver()
-      self.stateLock.lock()
-      self.interfaceCandidateCache = candidates
-      self.interfaceCandidateCacheUpdatedAt = DispatchTime.now().uptimeNanoseconds
-      self.stateLock.unlock()
+      self.stateLock.withLock { _ in
+        self.interfaceCandidateCache = candidates
+        self.interfaceCandidateCacheUpdatedAt = DispatchTime.now().uptimeNanoseconds
+      }
       let options = NetworkInterfaceSelection.options(from: candidates, savedName: savedName)
       DispatchQueue.main.async { [weak self] in
         guard let self, self.interfaceOptions != options else { return }
@@ -512,10 +493,10 @@ final class RemoteSessionModel: ObservableObject {
   }
 
   private func interfaceKind(for interfaceName: String) -> NetworkInterfaceKind? {
-    stateLock.lock()
-    defer { stateLock.unlock() }
-    return interfaceCandidateCache.first(where: { $0.name == interfaceName }).flatMap {
-      NetworkInterfaceSelection.effectiveKind(for: $0)
+    stateLock.withLock { _ in
+      return interfaceCandidateCache.first(where: { $0.name == interfaceName }).flatMap {
+        NetworkInterfaceSelection.effectiveKind(for: $0)
+      }
     }
   }
 
@@ -525,12 +506,15 @@ final class RemoteSessionModel: ObservableObject {
       return
     }
     let originalSelection = interfaceModeSnapshot().configuredName
-    explorationLock.lock()
-    guard !explorationState.isActive, Self.canStartExploration(connected: connected, connecting: connecting)
-    else { explorationLock.unlock(); return }
-    explorationState.start(originalSelection: originalSelection)
-    explorationPeersByInterface.removeAll()
-    explorationLock.unlock()
+    let started = explorationLock.withLock { _ in
+      guard !explorationState.isActive,
+        Self.canStartExploration(connected: connected, connecting: connecting)
+      else { return false }
+      explorationState.start(originalSelection: originalSelection)
+      explorationPeersByInterface.removeAll()
+      return true
+    }
+    guard started else { return }
     explorationMessage = nil
     explorationSecondsRemaining = 60
     explorationSettleWorkItem?.cancel()
@@ -555,9 +539,7 @@ final class RemoteSessionModel: ObservableObject {
 
   func adoptSecondaryConnectionInterface(_ interfaceName: String) {
     guard settings.role == .secondary else { return }
-    explorationLock.lock()
-    let wasExploring = explorationState.cancel() != nil
-    explorationLock.unlock()
+    let wasExploring = explorationLock.withLock { _ in explorationState.cancel() != nil }
     if let selectedInterface = Self.interfaceSelectionAfterSecondaryConnection(
       wasExploring: wasExploring, interfaceName: interfaceName)
     {
@@ -570,17 +552,13 @@ final class RemoteSessionModel: ObservableObject {
       DispatchQueue.main.async { [weak self] in self?.cancelExploration() }
       return
     }
-    explorationLock.lock()
-    let originalSelection = explorationState.cancel()
-    explorationLock.unlock()
+    let originalSelection = explorationLock.withLock { _ in explorationState.cancel() }
     guard let originalSelection else { return }
     finishExploration(selectedInterfaceName: originalSelection, message: nil)
   }
 
   private func updateExplorationClock() {
-    explorationLock.lock()
-    let update = explorationState.update()
-    explorationLock.unlock()
+    let update = explorationLock.withLock { _ in explorationState.update() }
     switch update {
     case .idle:
       explorationSecondsRemaining = nil
@@ -597,15 +575,15 @@ final class RemoteSessionModel: ObservableObject {
 
   func noteExplorationPeer(_ peer: DiscoveredPeer, interface: LinkInterface) {
     guard let kind = interface.kind, peer.versionMatches else { return }
-    explorationLock.lock()
-    guard explorationState.isActive else { explorationLock.unlock(); return }
-    explorationState.recordFound(interfaceName: interface.name, kind: kind)
-    explorationLock.unlock()
+    let recorded = explorationLock.withLock { _ in
+      guard explorationState.isActive else { return false }
+      explorationState.recordFound(interfaceName: interface.name, kind: kind)
+      return true
+    }
+    guard recorded else { return }
     DispatchQueue.main.async { [weak self] in
       guard let self else { return }
-      self.explorationLock.lock()
-      guard self.explorationState.isActive else { self.explorationLock.unlock(); return }
-      self.explorationLock.unlock()
+      guard self.explorationLock.withLock({ _ in self.explorationState.isActive }) else { return }
       self.explorationPeersByInterface[interface.name] = peer
       guard self.explorationSettleWorkItem == nil else { return }
       let item = DispatchWorkItem { [weak self] in self?.finishExplorationAfterDiscovery() }
@@ -615,9 +593,7 @@ final class RemoteSessionModel: ObservableObject {
   }
 
   private func finishExplorationAfterDiscovery() {
-    explorationLock.lock()
-    let selectedInterfaceName = explorationState.finishFound()
-    explorationLock.unlock()
+    let selectedInterfaceName = explorationLock.withLock { _ in explorationState.finishFound() }
     guard let selectedInterfaceName else { return }
     if let peer = explorationPeersByInterface[selectedInterfaceName] {
       peers.removeAll { $0.key == peer.key }
@@ -627,9 +603,9 @@ final class RemoteSessionModel: ObservableObject {
   }
 
   private func finishExploration(selectedInterfaceName: String, message: String?) {
-    explorationLock.lock()
-    _ = explorationState.cancel()
-    explorationLock.unlock()
+    explorationLock.withLock { _ in
+      _ = explorationState.cancel()
+    }
     explorationTimer?.setEventHandler {}
     explorationTimer?.cancel()
     explorationTimer = nil
@@ -639,31 +615,29 @@ final class RemoteSessionModel: ObservableObject {
     explorationMessage = message
     explorationPeersByInterface.removeAll()
     settings.interfaceName = selectedInterfaceName
-    stateLock.lock()
-    configuredInterfaceName = selectedInterfaceName
-    stateLock.unlock()
+    stateLock.withLock { _ in
+      configuredInterfaceName = selectedInterfaceName
+    }
     onInterfaceSelection?(selectedInterfaceName)
     refreshInterfaceOptions()
     signalInterfaceModeChanged()
   }
 
   private func signalInterfaceModeChanged() {
-    stateLock.lock()
-    interfaceModeGeneration &+= 1
-    let semaphores = [discoveryModeWakeSemaphore, acceptModeWakeSemaphore,
-                      beaconModeWakeSemaphore].compactMap { $0 }
-    stateLock.unlock()
+    let semaphores = stateLock.withLock { _ in
+      interfaceModeGeneration &+= 1
+      let semaphores = [discoveryModeWakeSemaphore, acceptModeWakeSemaphore,
+                        beaconModeWakeSemaphore].compactMap { $0 }
+      return semaphores
+    }
     semaphores.forEach { $0.signal() }
   }
 
   private func interfaceModeSnapshot() -> (generation: UInt64, exploring: Bool, configuredName: String) {
-    stateLock.lock()
-    let generation = interfaceModeGeneration
-    let configuredName = configuredInterfaceName
-    stateLock.unlock()
-    explorationLock.lock()
-    let exploring = explorationState.isActive
-    explorationLock.unlock()
+    let (generation, configuredName) = stateLock.withLock { _ in
+      (interfaceModeGeneration, configuredInterfaceName)
+    }
+    let exploring = explorationLock.withLock { _ in explorationState.isActive }
     return (generation, exploring, configuredName)
   }
 
@@ -698,10 +672,10 @@ final class RemoteSessionModel: ObservableObject {
   func start(settings: SessionSettings) {
     stop()
     self.settings = settings
-    stateLock.lock()
-    configuredInterfaceName = settings.interfaceName
-    audioSharingSnapshot = settings.audioSharingEnabled
-    stateLock.unlock()
+    stateLock.withLock { _ in
+      configuredInterfaceName = settings.interfaceName
+      audioSharingSnapshot = settings.audioSharingEnabled
+    }
     audioPlayer.setEnabled(settings.audioSharingEnabled)
     refreshInterfaceOptions()
     if IdentityStoreProvider.isTestHost && !allowsTestSessions {
@@ -713,19 +687,20 @@ final class RemoteSessionModel: ObservableObject {
     setInputPostingPermissionSnapshot(hasInputPostingPermission)
     inputPostingPermissionGranted = hasInputPostingPermission
     setPermissionSnapshot(false)
-    stateLock.lock()
-    activeRun += 1
-    let run = activeRun
-    isActive = true
-    let stopSemaphore = DispatchSemaphore(value: 0)
-    let discoveryModeWakeSemaphore = DispatchSemaphore(value: 0)
-    let acceptModeWakeSemaphore = DispatchSemaphore(value: 0)
-    let beaconModeWakeSemaphore = DispatchSemaphore(value: 0)
-    beaconStopSemaphore = stopSemaphore
-    self.discoveryModeWakeSemaphore = discoveryModeWakeSemaphore
-    self.acceptModeWakeSemaphore = acceptModeWakeSemaphore
-    self.beaconModeWakeSemaphore = beaconModeWakeSemaphore
-    stateLock.unlock()
+    let (run, stopSemaphore, discoveryModeWakeSemaphore, acceptModeWakeSemaphore, beaconModeWakeSemaphore) = stateLock.withLock { _ in
+      activeRun += 1
+      let run = activeRun
+      isActive = true
+      let stopSemaphore = DispatchSemaphore(value: 0)
+      let discoveryModeWakeSemaphore = DispatchSemaphore(value: 0)
+      let acceptModeWakeSemaphore = DispatchSemaphore(value: 0)
+      let beaconModeWakeSemaphore = DispatchSemaphore(value: 0)
+      beaconStopSemaphore = stopSemaphore
+      self.discoveryModeWakeSemaphore = discoveryModeWakeSemaphore
+      self.acceptModeWakeSemaphore = acceptModeWakeSemaphore
+      self.beaconModeWakeSemaphore = beaconModeWakeSemaphore
+      return (run, stopSemaphore, discoveryModeWakeSemaphore, acceptModeWakeSemaphore, beaconModeWakeSemaphore)
+    }
     status = L10n.string(settings.role == .main ? "Secondaryを検索中" : "Secondary待機中")
     if settings.role == .secondary { scheduleInputPostingPermissionRefresh(run: run) }
 
@@ -738,9 +713,9 @@ final class RemoteSessionModel: ObservableObject {
           _ = try JSONDecoder().decode([PairedPeer].self, from: peers)
         }
         guard self.isRunActive(run) else { return }
-        self.stateLock.lock()
-        self.keychainReady = true
-        self.stateLock.unlock()
+        self.stateLock.withLock { _ in
+          self.keychainReady = true
+        }
         self.installIdentity(identity)
         let hasPermission = self.screenPermissionCheck()
         self.setPermissionSnapshot(hasPermission)
@@ -758,9 +733,9 @@ final class RemoteSessionModel: ObservableObject {
             beaconModeWakeSemaphore: beaconModeWakeSemaphore)
         }
       } catch {
-        self.stateLock.lock()
-        self.keychainReady = false
-        self.stateLock.unlock()
+        self.stateLock.withLock { _ in
+          self.keychainReady = false
+        }
         let status = (error as NSError).code
       self.publishStatus(L10n.format("キーチェーンにアクセスできませんでした（%lld）", Int64(status)), run: run)
       }
@@ -783,50 +758,51 @@ final class RemoteSessionModel: ObservableObject {
     explorationSettleWorkItem = nil
     explorationSecondsRemaining = nil
     explorationMessage = nil
-    explorationLock.lock()
-    _ = explorationState.cancel()
-    explorationPeersByInterface.removeAll()
-    explorationLock.unlock()
+    explorationLock.withLock { _ in
+      _ = explorationState.cancel()
+      explorationPeersByInterface.removeAll()
+    }
     connecting = false
-    stateLock.lock()
-    connectGeneration &+= 1
-    interfaceModeGeneration &+= 1
-    isActive = false
-    activeRun += 1
-    let listeners = tcpListeners
-    let discoveryListeners = beaconListeners
-    let sockets = Array(activeSockets.values)
-    intentionalSockets.removeAll()
-    let sender = captureSender
-    let connection = recordConnection
-    let wasMain = settings.role == .main
-    let display = virtualDisplay
-    let cancelCaptureWait = captureWaitCancellation
-    let stopSemaphore = beaconStopSemaphore
-    let modeSemaphores = [discoveryModeWakeSemaphore, acceptModeWakeSemaphore,
-                          beaconModeWakeSemaphore].compactMap { $0 }
-    beaconStopSemaphore = nil
-    discoveryModeWakeSemaphore = nil
-    acceptModeWakeSemaphore = nil
-    beaconModeWakeSemaphore = nil
-    tcpListeners.removeAll()
-    beaconListeners.removeAll()
-    activeInterfaceCandidates.removeAll()
-    recordConnection = nil
-    socketTransport = nil
-    activeSockets.removeAll()
-    captureSender = nil
-    virtualDisplay = nil
-    virtualDisplayRun = nil
-    virtualDisplayOwnerKey = nil
-    virtualDisplayRequest = nil
-    virtualDisplayGrace = nil
-    connectedMainKey = nil
-    captureWaitCancellation = nil
-    captureWaitID = nil
-    keychainReady = false
-    identity = nil
-    stateLock.unlock()
+    let (listeners, discoveryListeners, sockets, sender, connection, wasMain, display, cancelCaptureWait, stopSemaphore, modeSemaphores) = stateLock.withLock { _ in
+      connectGeneration &+= 1
+      interfaceModeGeneration &+= 1
+      isActive = false
+      activeRun += 1
+      let listeners = tcpListeners
+      let discoveryListeners = beaconListeners
+      let sockets = Array(activeSockets.values)
+      intentionalSockets.removeAll()
+      let sender = captureSender
+      let connection = recordConnection
+      let wasMain = settings.role == .main
+      let display = virtualDisplay
+      let cancelCaptureWait = captureWaitCancellation
+      let stopSemaphore = beaconStopSemaphore
+      let modeSemaphores = [discoveryModeWakeSemaphore, acceptModeWakeSemaphore,
+                            beaconModeWakeSemaphore].compactMap { $0 }
+      beaconStopSemaphore = nil
+      discoveryModeWakeSemaphore = nil
+      acceptModeWakeSemaphore = nil
+      beaconModeWakeSemaphore = nil
+      tcpListeners.removeAll()
+      beaconListeners.removeAll()
+      activeInterfaceCandidates.removeAll()
+      recordConnection = nil
+      socketTransport = nil
+      activeSockets.removeAll()
+      captureSender = nil
+      virtualDisplay = nil
+      virtualDisplayRun = nil
+      virtualDisplayOwnerKey = nil
+      virtualDisplayRequest = nil
+      virtualDisplayGrace = nil
+      connectedMainKey = nil
+      captureWaitCancellation = nil
+      captureWaitID = nil
+      keychainReady = false
+      identity = nil
+      return (listeners, discoveryListeners, sockets, sender, connection, wasMain, display, cancelCaptureWait, stopSemaphore, modeSemaphores)
+    }
     stopSemaphore?.signal()
     stopSemaphore?.signal()
     stopSemaphore?.signal()
@@ -861,9 +837,9 @@ final class RemoteSessionModel: ObservableObject {
     remoteName = ""
     resetStatistics()
     peers = []
-    peerLock.lock()
-    peerNames.removeAll()
-    peerLock.unlock()
+    peerLock.withLock { _ in
+      peerNames.removeAll()
+    }
     status = L10n.string("停止中")
   }
 
@@ -873,9 +849,7 @@ final class RemoteSessionModel: ObservableObject {
     if screenPermissionGranted {
       status = connected ? L10n.format("接続中: %@", remoteName)
         : L10n.string("画面収録を許可済み。Secondary待機中")
-      stateLock.lock()
-      let sender = captureSender
-      stateLock.unlock()
+      let sender = stateLock.withLock { _ in captureSender }
       sender?.start()
     } else {
       status = L10n.string("システム設定で画面収録を許可してください")
@@ -913,15 +887,15 @@ final class RemoteSessionModel: ObservableObject {
   func dismissImportantNotice() { importantNotice = nil }
 
   private var hasInputPostingPermission: Bool {
-    permissionLock.lock()
-    defer { permissionLock.unlock() }
-    return inputPostingPermissionSnapshot
+    permissionLock.withLock { _ in
+      return inputPostingPermissionSnapshot
+    }
   }
 
   private func setInputPostingPermissionSnapshot(_ value: Bool) {
-    permissionLock.lock()
-    inputPostingPermissionSnapshot = value
-    permissionLock.unlock()
+    permissionLock.withLock { _ in
+      inputPostingPermissionSnapshot = value
+    }
   }
 
   private func stopInputPostingPermissionRefresh() {
@@ -977,28 +951,28 @@ final class RemoteSessionModel: ObservableObject {
 
   func sendInputEvent(_ event: InputEvent) {
     guard settings.role == .main, connected, !displayTransitioning else { return }
-    stateLock.lock()
-    let connection = recordConnection
-    let run = activeRun
-    stateLock.unlock()
+    let (connection, run) = stateLock.withLock { _ in
+      (recordConnection, activeRun)
+    }
     guard let connection else { return }
     let connectionID = ObjectIdentifier(connection)
-    inputQueueLock.lock()
-    let generation = inputQueueGeneration
-    let queued = QueuedInputEvent(
-      event: event, connectionID: connectionID, generation: generation)
-    if case .pointer(_, .move, _, _, _, _) = event,
-      let last = inputQueue.last,
-      case .pointer(_, .move, _, _, _, _) = last.event,
-      last.connectionID == connectionID, last.generation == generation
-    {
-      inputQueue[inputQueue.count - 1] = queued
-    } else {
-      inputQueue.append(queued)
+    let (generation, shouldSchedule) = inputQueueLock.withLock { _ in
+      let generation = inputQueueGeneration
+      let queued = QueuedInputEvent(
+        event: event, connectionID: connectionID, generation: generation)
+      if case .pointer(_, .move, _, _, _, _) = event,
+        let last = inputQueue.last,
+        case .pointer(_, .move, _, _, _, _) = last.event,
+        last.connectionID == connectionID, last.generation == generation
+      {
+        inputQueue[inputQueue.count - 1] = queued
+      } else {
+        inputQueue.append(queued)
+      }
+      let shouldSchedule = !inputDrainScheduled
+      inputDrainScheduled = true
+      return (generation, shouldSchedule)
     }
-    let shouldSchedule = !inputDrainScheduled
-    inputDrainScheduled = true
-    inputQueueLock.unlock()
     if shouldSchedule {
       scheduleInputDrain(connection: connection, run: run, generation: generation)
     }
@@ -1021,9 +995,9 @@ final class RemoteSessionModel: ObservableObject {
     }
     guard settings.audioSharingEnabled != enabled else { return }
     settings.audioSharingEnabled = enabled
-    stateLock.lock()
-    audioSharingSnapshot = enabled
-    stateLock.unlock()
+    stateLock.withLock { _ in
+      audioSharingSnapshot = enabled
+    }
     audioPlayer.setEnabled(enabled)
     guard settings.role == .main, connected else { return }
     let (connection, run) = currentConnection()
@@ -1108,10 +1082,10 @@ final class RemoteSessionModel: ObservableObject {
   }
 
   private func socket(for connection: RecordConnection, run: Int) -> SocketTransport? {
-    stateLock.lock()
-    defer { stateLock.unlock() }
-    guard isActive, activeRun == run, recordConnection === connection else { return nil }
-    return socketTransport
+    stateLock.withLock { _ in
+      guard isActive, activeRun == run, recordConnection === connection else { return nil }
+      return socketTransport
+    }
   }
 
   private func scheduleInputDrain(
@@ -1128,18 +1102,38 @@ final class RemoteSessionModel: ObservableObject {
   ) {
     var sentCount = 0
     while true {
-      inputQueueLock.lock()
-      if inputQueueGeneration != generation {
-        inputDrainScheduled = false
-        let hasPending = !inputQueue.isEmpty
-        inputQueueLock.unlock()
+      enum DrainStep {
+        case superseded(hasPending: Bool)
+        case empty
+        case send(QueuedInputEvent)
+      }
+      let step: DrainStep = inputQueueLock.withLock { _ in
+        guard inputQueueGeneration == generation else {
+          inputDrainScheduled = false
+          return .superseded(hasPending: !inputQueue.isEmpty)
+        }
+        guard let next = inputQueue.first else {
+          inputDrainScheduled = false
+          return .empty
+        }
+        inputQueue.removeFirst()
+        return .send(next)
+      }
+      let next: QueuedInputEvent
+      switch step {
+      case .empty:
+        return
+      case .send(let event):
+        next = event
+      case .superseded(let hasPending):
         let current = currentConnection()
         if hasPending, let nextConnection = current.0 {
-          inputQueueLock.lock()
-          let nextGeneration = inputQueueGeneration
-          let shouldReschedule = !inputDrainScheduled && !inputQueue.isEmpty
-          if shouldReschedule { inputDrainScheduled = true }
-          inputQueueLock.unlock()
+          let (nextGeneration, shouldReschedule) = inputQueueLock.withLock { _ in
+            let nextGeneration = inputQueueGeneration
+            let shouldReschedule = !inputDrainScheduled && !inputQueue.isEmpty
+            if shouldReschedule { inputDrainScheduled = true }
+            return (nextGeneration, shouldReschedule)
+          }
           if shouldReschedule {
             scheduleInputDrain(
               connection: nextConnection, run: current.1, generation: nextGeneration)
@@ -1147,13 +1141,6 @@ final class RemoteSessionModel: ObservableObject {
         }
         return
       }
-      guard let next = inputQueue.first else {
-        inputDrainScheduled = false
-        inputQueueLock.unlock()
-        return
-      }
-      inputQueue.removeFirst()
-      inputQueueLock.unlock()
 
       guard next.generation == generation,
         next.connectionID == ObjectIdentifier(connection), isRunActive(run),
@@ -1168,23 +1155,21 @@ final class RemoteSessionModel: ObservableObject {
           let sequence = nextInputSequence
           queuedSequence = sequence
           nextInputSequence &+= 1
-          inputMetricsLock.lock()
-          let sentAt = DispatchTime.now().uptimeNanoseconds
-          inputLatencyLedger.recordSent(sequence: sequence, at: sentAt)
-          inputMetricsLock.unlock()
+          inputMetricsLock.withLock { _ in
+            inputLatencyLedger.recordSent(
+              sequence: sequence, at: DispatchTime.now().uptimeNanoseconds)
+          }
           try connection.send(.control, ControlMessage.inputSequence(sequence).encoded)
         }
         try connection.send(.input, next.event.encoded)
       } catch {
         if let failedSequence = queuedSequence {
-          inputMetricsLock.lock()
-          inputLatencyLedger.cancel(sequence: failedSequence)
-          inputMetricsLock.unlock()
+          inputMetricsLock.withLock { _ in
+            inputLatencyLedger.cancel(sequence: failedSequence)
+          }
         }
         resetInputQueue(ifGeneration: generation)
-        stateLock.lock()
-        let socket = recordConnection === connection ? socketTransport : nil
-        stateLock.unlock()
+        let socket = stateLock.withLock { _ in recordConnection === connection ? socketTransport : nil }
         socket?.close()
         return
       }
@@ -1197,19 +1182,19 @@ final class RemoteSessionModel: ObservableObject {
   }
 
   private func resetInputQueue(ifGeneration generation: UInt64? = nil) {
-    inputQueueLock.lock()
-    if generation == nil || inputQueueGeneration == generation {
-      inputQueueGeneration &+= 1
-      inputQueue.removeAll()
-      inputDrainScheduled = false
+    inputQueueLock.withLock { _ in
+      if generation == nil || inputQueueGeneration == generation {
+        inputQueueGeneration &+= 1
+        inputQueue.removeAll()
+        inputDrainScheduled = false
+      }
     }
-    inputQueueLock.unlock()
   }
 
   private func currentConnection() -> (RecordConnection?, Int) {
-    stateLock.lock()
-    defer { stateLock.unlock() }
-    return (recordConnection, activeRun)
+    stateLock.withLock { _ in
+      return (recordConnection, activeRun)
+    }
   }
 
   func selectDisplay(_ selection: DisplaySelection) {
@@ -1313,10 +1298,9 @@ final class RemoteSessionModel: ObservableObject {
       DispatchQueue.main.async { [weak self] in self?.connect(to: peer) }
       return
     }
-    stateLock.lock()
-    let isKeychainReady = keychainReady
-    let attemptGeneration = connectGeneration
-    stateLock.unlock()
+    let (isKeychainReady, attemptGeneration) = stateLock.withLock { _ in
+      (keychainReady, connectGeneration)
+    }
     guard settings.role == .main, isKeychainReady, !connecting, !connected,
       peer.ready, peer.versionMatches else { return }
     if isExploring {
@@ -1428,21 +1412,18 @@ final class RemoteSessionModel: ObservableObject {
       DispatchQueue.main.async { [weak self] in self?.disconnect() }
       return
     }
-    stateLock.lock()
-    let socket = socketTransport
-    let connection = recordConnection
-    let wasConnecting = connecting
-    var sockets = Array(activeSockets.values)
-    if let socket, !sockets.contains(where: { $0 === socket }) { sockets.append(socket) }
-    guard socket != nil || wasConnecting || !sockets.isEmpty else {
-      stateLock.unlock()
-      return
+    let closing: (SocketTransport?, RecordConnection?, [SocketTransport])? = stateLock.withLock { _ in
+      let socket = socketTransport
+      var sockets = Array(activeSockets.values)
+      if let socket, !sockets.contains(where: { $0 === socket }) { sockets.append(socket) }
+      guard socket != nil || connecting || !sockets.isEmpty else { return nil }
+      connectGeneration &+= 1
+      for activeSocket in sockets {
+        intentionalSockets.insert(ObjectIdentifier(activeSocket))
+      }
+      return (socket, recordConnection, sockets)
     }
-    connectGeneration &+= 1
-    for activeSocket in sockets {
-      intentionalSockets.insert(ObjectIdentifier(activeSocket))
-    }
-    stateLock.unlock()
+    guard let (socket, connection, sockets) = closing else { return }
 
     cancelApproval()
     if let socket, let connection {
@@ -1453,18 +1434,18 @@ final class RemoteSessionModel: ObservableObject {
       for activeSocket in sockets where activeSocket !== socket { activeSocket.close() }
     } else {
       sockets.forEach { $0.close() }
-      stateLock.lock()
-      for activeSocket in sockets {
-        let identifier = ObjectIdentifier(activeSocket)
-        activeSockets.removeValue(forKey: identifier)
-        intentionalSockets.remove(identifier)
-        if socketTransport === activeSocket {
-          socketTransport = nil
-          recordConnection = nil
-          captureSender = nil
+      stateLock.withLock { _ in
+        for activeSocket in sockets {
+          let identifier = ObjectIdentifier(activeSocket)
+          activeSockets.removeValue(forKey: identifier)
+          intentionalSockets.remove(identifier)
+          if socketTransport === activeSocket {
+            socketTransport = nil
+            recordConnection = nil
+            captureSender = nil
+          }
         }
       }
-      stateLock.unlock()
       inputReplayer.suspend(timestamp: DispatchTime.now().uptimeNanoseconds)
       returnToPeerList(error: nil, userInitiated: true)
     }
@@ -1475,20 +1456,16 @@ final class RemoteSessionModel: ObservableObject {
   }
 
   func resolveApproval(_ approved: Bool) {
-    approvalLock.lock()
-    guard let semaphore = approvalSemaphore else {
-      approvalLock.unlock()
-      return
+    let resolved: (DispatchSemaphore, UUID?)? = approvalLock.withLock { _ in
+      guard let semaphore = approvalSemaphore else { return nil }
+      approvalResult = approved
+      approvalSemaphore = nil
+      return (semaphore, approvalID)
     }
-    let resolvedID = approvalID
-    approvalResult = approved
-    approvalSemaphore = nil
-    approvalLock.unlock()
+    guard let (semaphore, resolvedID) = resolved else { return }
     DispatchQueue.main.async { [weak self] in
       guard let self else { return }
-      self.approvalLock.lock()
-      let isCurrent = self.approvalID == resolvedID
-      self.approvalLock.unlock()
+      let isCurrent = self.approvalLock.withLock { _ in self.approvalID == resolvedID }
       if isCurrent { self.approvalSAS = nil }
     }
     semaphore.signal()
@@ -1578,9 +1555,9 @@ final class RemoteSessionModel: ObservableObject {
     return L10n.format("%@で待ち受け中。USB 接続のため速度が落ちることがあります", label)
   }
   private func currentInterfaceCandidates() -> [LinkInterface] {
-    stateLock.lock()
-    defer { stateLock.unlock() }
-    return activeInterfaceCandidates
+    stateLock.withLock { _ in
+      return activeInterfaceCandidates
+    }
   }
 
   func activeInterfaceCandidatesSnapshot() -> [LinkInterface] {
@@ -1589,19 +1566,18 @@ final class RemoteSessionModel: ObservableObject {
 
   private func resolvedInterfaceCandidates() -> [NetworkInterfaceCandidate] {
     interfaceInventoryQueue.sync {
-      stateLock.lock()
-      let cached = interfaceCandidateCache
-      let updatedAt = interfaceCandidateCacheUpdatedAt
-      stateLock.unlock()
+      let (cached, updatedAt) = stateLock.withLock { _ in
+        (interfaceCandidateCache, interfaceCandidateCacheUpdatedAt)
+      }
       let now = DispatchTime.now().uptimeNanoseconds
       if !cached.isEmpty, now >= updatedAt, now - updatedAt < 1_000_000_000 {
         return cached
       }
       let candidates = interfaceCandidateResolver()
-      stateLock.lock()
-      interfaceCandidateCache = candidates
-      interfaceCandidateCacheUpdatedAt = now
-      stateLock.unlock()
+      stateLock.withLock { _ in
+        interfaceCandidateCache = candidates
+        interfaceCandidateCacheUpdatedAt = now
+      }
       return candidates
     }
   }
@@ -1623,10 +1599,10 @@ final class RemoteSessionModel: ObservableObject {
   }
 
   private func setActiveInterfaceCandidates(_ candidates: [LinkInterface], run: Int) {
-    stateLock.lock()
-    guard isActive, activeRun == run else { stateLock.unlock(); return }
-    activeInterfaceCandidates = candidates
-    stateLock.unlock()
+    stateLock.withLock { _ in
+      guard isActive, activeRun == run else { return }
+      activeInterfaceCandidates = candidates
+    }
   }
 
   private func startDiscovery(
@@ -1652,15 +1628,16 @@ final class RemoteSessionModel: ObservableObject {
           do {
             let created = try self.beaconListenerFactory(
               interfaces, identity.publicKey, self.beaconPort)
-            self.stateLock.lock()
-            guard self.isActive && self.activeRun == run else {
-              self.stateLock.unlock()
+            let installed = self.stateLock.withLock { _ in
+              guard self.isActive && self.activeRun == run else { return false }
+              self.beaconListeners = [created]
+              return true
+            }
+            guard installed else {
               created.close()
               return
             }
             listener = created
-            self.beaconListeners = [created]
-            self.stateLock.unlock()
             created.updateInterfaces(interfaces)
           } catch {
             self.publishStatusUnlessConnected(
@@ -1730,9 +1707,9 @@ final class RemoteSessionModel: ObservableObject {
             self.isRunActive(run) {
             guard let key = Data(base64Encoded: beacon.key), beacon.role != settings.role.rawValue
             else { continue }
-            self.peerLock.lock()
-            self.peerNames[key] = beacon.name
-            self.peerLock.unlock()
+            self.peerLock.withLock { _ in
+              self.peerNames[key] = beacon.name
+            }
             if settings.role == .main,
               let peer = Self.discoveredSecondary(
                 from: beacon, address: address, interfaceName: interfaceName)
@@ -1753,17 +1730,17 @@ final class RemoteSessionModel: ObservableObject {
           guard self.isRunActive(run) else { return }
           listener?.close()
           listener = nil
-          self.stateLock.lock()
-          if self.activeRun == run { self.beaconListeners.removeAll() }
-          self.stateLock.unlock()
+          self.stateLock.withLock { _ in
+            if self.activeRun == run { self.beaconListeners.removeAll() }
+          }
           self.publishStatusUnlessConnected(L10n.format("検索中: %@", error.localizedDescription), run: run)
           _ = stopSemaphore.wait(timeout: .now() + 0.5)
         }
       }
       listener?.close()
-      self.stateLock.lock()
-      if self.activeRun == run { self.beaconListeners.removeAll() }
-      self.stateLock.unlock()
+      self.stateLock.withLock { _ in
+        if self.activeRun == run { self.beaconListeners.removeAll() }
+      }
     }
   }
   private func startSecondary(
@@ -1780,9 +1757,9 @@ final class RemoteSessionModel: ObservableObject {
       var lastModeGeneration: UInt64 = 0
       defer {
         listeners.values.forEach { $0.close() }
-        self.stateLock.lock()
-        if self.activeRun == run { self.tcpListeners = [] }
-        self.stateLock.unlock()
+        self.stateLock.withLock { _ in
+          if self.activeRun == run { self.tcpListeners = [] }
+        }
       }
       self.beaconQueue.async { [weak self] in
         self?.broadcastBeacons(run: run, identity: identity, settings: settings,
@@ -1823,14 +1800,15 @@ final class RemoteSessionModel: ObservableObject {
                 listenerErrors[interface.name] = error.localizedDescription
               }
             }
-            self.stateLock.lock()
-            guard self.isActive, self.activeRun == run else {
-              self.stateLock.unlock()
+            let installed = self.stateLock.withLock { _ in
+              guard self.isActive, self.activeRun == run else { return false }
+              self.tcpListeners = Array(listeners.values)
+              return true
+            }
+            guard installed else {
               listeners.values.forEach { $0.close() }
               return
             }
-            self.tcpListeners = Array(listeners.values)
-            self.stateLock.unlock()
             let openedInterfaces = interfaces.filter { listeners[$0.name] != nil }
             let failures = listenerErrors.sorted { $0.key < $1.key }
               .map { "\($0.key): \($0.value)" }.joined(separator: ", ")
@@ -1855,9 +1833,9 @@ final class RemoteSessionModel: ObservableObject {
             listeners.removeAll()
             listenerErrors.removeAll()
             listenerSignatures.removeAll()
-            self.stateLock.lock()
-            if self.activeRun == run { self.tcpListeners = [] }
-            self.stateLock.unlock()
+            self.stateLock.withLock { _ in
+              if self.activeRun == run { self.tcpListeners = [] }
+            }
             self.publishStatusUnlessConnected(
               Self.interfaceErrorMessage(mode.configuredName, error: error), run: run)
             _ = acceptModeWakeSemaphore.wait(timeout: .now() + 0.5)
@@ -1900,9 +1878,9 @@ final class RemoteSessionModel: ObservableObject {
             listeners.removeValue(forKey: interfaceName)
             listenerSignatures.removeValue(forKey: interfaceName)
             listenerErrors[interfaceName] = error.localizedDescription
-            self.stateLock.lock()
-            if self.activeRun == run { self.tcpListeners = Array(listeners.values) }
-            self.stateLock.unlock()
+            self.stateLock.withLock { _ in
+              if self.activeRun == run { self.tcpListeners = Array(listeners.values) }
+            }
             _ = stopSemaphore.wait(timeout: .now() + 0.5)
             guard self.isRunActive(run) else { return }
             nextInterfaceRefresh = ProcessInfo.processInfo.systemUptime + 0.5
@@ -1954,9 +1932,9 @@ final class RemoteSessionModel: ObservableObject {
         service: peerService,
         identityStore: identityStore,
         onAuthenticatedPeerKey: { authenticatedMainKey = $0 })
-      stateLock.lock()
-      connectedMainKey = authenticatedMainKey
-      stateLock.unlock()
+      stateLock.withLock { _ in
+        connectedMainKey = authenticatedMainKey
+      }
       guard isRunActive(run) else {
         socket.close()
         untrackSocket(socket)
@@ -1967,9 +1945,9 @@ final class RemoteSessionModel: ObservableObject {
         case .displayRequest(let request) = try ControlMessage.decode(requestPayload)
       else { throw RemoteError.invalidRecord }
       let initialList = try currentDisplayList()
-      stateLock.lock()
-      logicalMainDisplayID = initialList.displays.first(where: \.isMain)?.id
-      stateLock.unlock()
+      stateLock.withLock { _ in
+        logicalMainDisplayID = initialList.displays.first(where: \.isMain)?.id
+      }
       try result.0.send(.control, ControlMessage.displayList(initialList).encoded)
       let displayMonitor = DisplayReconfigurationMonitor(
         connection: result.0, initialList: initialList,
@@ -2110,13 +2088,14 @@ final class RemoteSessionModel: ObservableObject {
       initialFrameNumber: initialFrameNumber,
       onBeforeVideoFrame: { [weak self] captureTime in
         guard let self else { return }
-        self.pendingInputSequenceLock.lock()
-        let count = self.pendingSecondaryInputSequences.prefix {
-          $0.replayedAt <= captureTime
-        }.count
-        let sequences = Array(self.pendingSecondaryInputSequences.prefix(count))
-        self.pendingSecondaryInputSequences.removeFirst(count)
-        self.pendingInputSequenceLock.unlock()
+        let sequences = self.pendingInputSequenceLock.withLock { _ in
+          let count = self.pendingSecondaryInputSequences.prefix {
+            $0.replayedAt <= captureTime
+          }.count
+          let sequences = Array(self.pendingSecondaryInputSequences.prefix(count))
+          self.pendingSecondaryInputSequences.removeFirst(count)
+          return sequences
+        }
         for item in sequences {
           try? connection.send(.control, ControlMessage.inputApplied(item.sequence).encoded)
         }
@@ -2139,17 +2118,17 @@ final class RemoteSessionModel: ObservableObject {
   }
 
   private func claimSecondaryConnection(_ id: UUID, run: Int) -> Bool {
-    stateLock.lock()
-    defer { stateLock.unlock() }
-    guard isActive, activeRun == run, secondaryClaimID == nil else { return false }
-    secondaryClaimID = id
-    return true
+    stateLock.withLock { _ in
+      guard isActive, activeRun == run, secondaryClaimID == nil else { return false }
+      secondaryClaimID = id
+      return true
+    }
   }
 
   private func releaseSecondaryClaim(_ id: UUID) {
-    stateLock.lock()
-    if secondaryClaimID == id { secondaryClaimID = nil }
-    stateLock.unlock()
+    stateLock.withLock { _ in
+      if secondaryClaimID == id { secondaryClaimID = nil }
+    }
   }
 
   private func broadcastBeacons(
@@ -2228,26 +2207,26 @@ final class RemoteSessionModel: ObservableObject {
           guard isRunActive(run) else { continue }
           if hasInputPostingPermission { try inputReplayer.replay(event) }
           if case .key(_, _, true, _, _) = event {
-            pendingInputSequenceLock.lock()
-            if let sequence = pendingSecondaryInputSequence {
-              if hasInputPostingPermission {
-                if pendingSecondaryInputSequences.count >= 128 {
-                  pendingSecondaryInputSequences.removeFirst()
+            pendingInputSequenceLock.withLock { _ in
+              if let sequence = pendingSecondaryInputSequence {
+                if hasInputPostingPermission {
+                  if pendingSecondaryInputSequences.count >= 128 {
+                    pendingSecondaryInputSequences.removeFirst()
+                  }
+                  pendingSecondaryInputSequences.append((sequence, DispatchTime.now().uptimeNanoseconds))
                 }
-                pendingSecondaryInputSequences.append((sequence, DispatchTime.now().uptimeNanoseconds))
+                pendingSecondaryInputSequence = nil
               }
-              pendingSecondaryInputSequence = nil
             }
-            pendingInputSequenceLock.unlock()
           }
           continue
         }
         guard channel == .control else { throw RemoteError.invalidRecord }
         switch try ControlMessage.decode(payload) {
         case .inputSequence(let sequence):
-          pendingInputSequenceLock.lock()
-          pendingSecondaryInputSequence = sequence
-          pendingInputSequenceLock.unlock()
+          pendingInputSequenceLock.withLock { _ in
+            pendingSecondaryInputSequence = sequence
+          }
         case .ping(let value):
           try connection.send(.control, ControlMessage.pong(value).encoded)
         case .pong:
@@ -2519,9 +2498,9 @@ final class RemoteSessionModel: ObservableObject {
         case .control:
           switch try ControlMessage.decode(payload) {
           case .inputApplied(let sequence):
-            inputMetricsLock.lock()
-            _ = inputLatencyLedger.recordApplied(sequence: sequence)
-            inputMetricsLock.unlock()
+            inputMetricsLock.withLock { _ in
+              _ = inputLatencyLedger.recordApplied(sequence: sequence)
+            }
           case .ping(let value):
             try connection.send(.control, ControlMessage.pong(value).encoded)
           case .pong:
@@ -2746,36 +2725,38 @@ final class RemoteSessionModel: ObservableObject {
   private func startSecondaryAudio(connection: RecordConnection, run: Int) {
     guard isRunActive(run) else { return }
     let streamer = SystemAudioStreamer(connection: connection)
-    secondaryAudioLock.lock()
-    let previous = secondaryAudio
-    secondaryAudio = streamer
-    secondaryAudioLock.unlock()
+    let previous = secondaryAudioLock.withLock { _ in
+      let previous = secondaryAudio
+      secondaryAudio = streamer
+      return previous
+    }
     previous?.stop()
     do {
       try streamer.start()
     } catch {
       Logger(subsystem: "com.mtkg.macRemote", category: "audio").error(
         "audio tap failed: \(String(describing: error), privacy: .public)")
-      secondaryAudioLock.lock()
-      if secondaryAudio === streamer { secondaryAudio = nil }
-      secondaryAudioLock.unlock()
+      secondaryAudioLock.withLock { _ in
+        if secondaryAudio === streamer { secondaryAudio = nil }
+      }
     }
     // A session that ended while the tap was starting must not leave it running.
     if !isRunActive(run) { stopSecondaryAudio() }
   }
 
   private func stopSecondaryAudio() {
-    secondaryAudioLock.lock()
-    let streamer = secondaryAudio
-    secondaryAudio = nil
-    secondaryAudioLock.unlock()
+    let streamer = secondaryAudioLock.withLock { _ in
+      let streamer = secondaryAudio
+      secondaryAudio = nil
+      return streamer
+    }
     streamer?.stop()
   }
 
   private var isAudioSharingEnabledSnapshot: Bool {
-    stateLock.lock()
-    defer { stateLock.unlock() }
-    return audioSharingSnapshot
+    stateLock.withLock { _ in
+      return audioSharingSnapshot
+    }
   }
 
   private func makeHeartbeatTimer(
@@ -2825,10 +2806,9 @@ final class RemoteSessionModel: ObservableObject {
     }
     let screens = NSScreen.screens
     var displays: [DisplayDescriptor] = []
-    stateLock.lock()
-    let ownVirtualID = virtualDisplayRun == activeRun ? virtualDisplay?.displayID : nil
-    let previousMainID = logicalMainDisplayID
-    stateLock.unlock()
+    let (ownVirtualID, previousMainID) = stateLock.withLock { _ in
+      (virtualDisplayRun == activeRun ? virtualDisplay?.displayID : nil, logicalMainDisplayID)
+    }
     let physicalIDs = ids.prefix(Int(count)).filter { $0 != ownVirtualID }
     let activeMainID = CGMainDisplayID()
     let preferredMainID = ownVirtualID == activeMainID ? previousMainID : activeMainID
@@ -2836,9 +2816,9 @@ final class RemoteSessionModel: ObservableObject {
       physicalIDs.contains(where: { $0 == preferredMainID })
       ? preferredMainID : physicalIDs.first
     if ownVirtualID == nil, let mainID {
-      stateLock.lock()
-      logicalMainDisplayID = mainID
-      stateLock.unlock()
+      stateLock.withLock { _ in
+        logicalMainDisplayID = mainID
+      }
     }
     for id in physicalIDs {
       guard displays.count < DisplayList.maximumCount else { break }
@@ -2887,12 +2867,13 @@ final class RemoteSessionModel: ObservableObject {
       guard let self else { return }
       let elapsed = DispatchTime.now().uptimeNanoseconds &- decodedAt
       self.mainStatistics.recordDisplay(nanoseconds: elapsed)
-      self.inputMetricsLock.lock()
-      let latencyValues = self.inputLatencyLedger.recordDisplay(
-        at: DispatchTime.now().uptimeNanoseconds)
-      let median = self.inputLatencyLedger.median
-      let p95 = self.inputLatencyLedger.p95
-      self.inputMetricsLock.unlock()
+      let (latencyValues, median, p95) = self.inputMetricsLock.withLock { _ in
+        let latencyValues = self.inputLatencyLedger.recordDisplay(
+          at: DispatchTime.now().uptimeNanoseconds)
+        let median = self.inputLatencyLedger.median
+        let p95 = self.inputLatencyLedger.p95
+        return (latencyValues, median, p95)
+      }
       if !latencyValues.isEmpty {
         self.inputLatencyMedianText = Self.milliseconds(median)
         self.inputLatencyP95Text = Self.milliseconds(p95)
@@ -2919,20 +2900,17 @@ final class RemoteSessionModel: ObservableObject {
   private func requestApproval(_ sas: String, socket: SocketTransport) -> Bool {
     let semaphore = DispatchSemaphore(value: 0)
     let identifier = UUID()
-    approvalLock.lock()
-    guard approvalSemaphore == nil else {
-      approvalLock.unlock()
-      return false
+    let registered = approvalLock.withLock { _ in
+      guard approvalSemaphore == nil else { return false }
+      approvalResult = false
+      approvalSemaphore = semaphore
+      approvalID = identifier
+      return true
     }
-    approvalResult = false
-    approvalSemaphore = semaphore
-    approvalID = identifier
-    approvalLock.unlock()
+    guard registered else { return false }
     DispatchQueue.main.async { [weak self] in
       guard let self else { return }
-      self.approvalLock.lock()
-      let isCurrent = self.approvalID == identifier
-      self.approvalLock.unlock()
+      let isCurrent = self.approvalLock.withLock { _ in self.approvalID == identifier }
       guard isCurrent else { return }
       self.approvalSAS = sas
       self.onApprovalRequested?()
@@ -2946,18 +2924,17 @@ final class RemoteSessionModel: ObservableObject {
       }
       if socket.isPeerDisconnected() { break }
     }
-    approvalLock.lock()
-    let approved = didSignal && approvalID == identifier && approvalResult
-    if approvalID == identifier {
-      approvalSemaphore = nil
-      approvalID = nil
+    let approved = approvalLock.withLock { _ in
+      let approved = didSignal && approvalID == identifier && approvalResult
+      if approvalID == identifier {
+        approvalSemaphore = nil
+        approvalID = nil
+      }
+      return approved
     }
-    approvalLock.unlock()
     DispatchQueue.main.async { [weak self] in
       guard let self else { return }
-      self.approvalLock.lock()
-      let isCurrent = self.approvalID == nil
-      self.approvalLock.unlock()
+      let isCurrent = self.approvalLock.withLock { _ in self.approvalID == nil }
       if isCurrent { self.approvalSAS = nil }
     }
     return approved
@@ -3014,156 +2991,150 @@ final class RemoteSessionModel: ObservableObject {
   }
 
   private func remotePeerName(for key: Data?) -> String? {
-    peerLock.lock()
-    defer { peerLock.unlock() }
-    guard let key else { return nil }
-    return peerNames[key]
+    peerLock.withLock { _ in
+      guard let key else { return nil }
+      return peerNames[key]
+    }
   }
 
   private var hasScreenPermission: Bool {
-    permissionLock.lock()
-    defer { permissionLock.unlock() }
-    return permissionSnapshot
+    permissionLock.withLock { _ in
+      return permissionSnapshot
+    }
   }
 
   private func setPermissionSnapshot(_ value: Bool) {
-    permissionLock.lock()
-    permissionSnapshot = value
-    permissionLock.unlock()
+    permissionLock.withLock { _ in
+      permissionSnapshot = value
+    }
   }
 
   private func installIdentity(_ identity: HandshakeIdentity) {
-    stateLock.lock()
-    self.identity = identity
-    stateLock.unlock()
+    stateLock.withLock { _ in
+      self.identity = identity
+    }
   }
 
   private func currentIdentity(run: Int) throws -> HandshakeIdentity {
-    stateLock.lock()
-    defer { stateLock.unlock() }
-    guard isActive, activeRun == run, let identity else { throw RemoteError.authenticationFailed }
-    return identity
+    try stateLock.withLock { _ in
+      guard isActive, activeRun == run, let identity else { throw RemoteError.authenticationFailed }
+      return identity
+    }
   }
 
   private func installConnection(
     _ connection: RecordConnection, socket: SocketTransport, sender: ScreenCaptureSender?, run: Int,
     expectedConnectGeneration: UInt64? = nil, requireInstalledSocket: Bool = false
   ) -> Bool {
-    stateLock.lock()
-    guard isActive, activeRun == run,
-      expectedConnectGeneration == nil || connectGeneration == expectedConnectGeneration,
-      !requireInstalledSocket || socketTransport === socket
-    else {
-      stateLock.unlock()
-      socket.close()
-      return false
+    let installed = stateLock.withLock { _ in
+      guard isActive, activeRun == run,
+        expectedConnectGeneration == nil || connectGeneration == expectedConnectGeneration,
+        !requireInstalledSocket || socketTransport === socket
+      else { return false }
+      recordConnection = connection
+      socketTransport = socket
+      captureSender = sender
+      return true
     }
-    recordConnection = connection
-    socketTransport = socket
-    captureSender = sender
-    stateLock.unlock()
-    return true
+    if !installed { socket.close() }
+    return installed
   }
 
   private func installVirtualDisplay(
     _ display: VirtualDisplay, run: Int, ownerKey: Data? = nil, request: DisplayRequest,
     socket: SocketTransport? = nil
   ) -> Bool {
-    stateLock.lock()
-    guard isActive, activeRun == run, virtualDisplay == nil,
-      socket == nil || socketTransport === socket else {
-      stateLock.unlock()
-      return false
+    stateLock.withLock { _ in
+      guard isActive, activeRun == run, virtualDisplay == nil,
+        socket == nil || socketTransport === socket else {
+        return false
+      }
+      virtualDisplay = display
+      virtualDisplayRun = run
+      virtualDisplayOwnerKey = ownerKey ?? connectedMainKey
+      virtualDisplayRequest = request
+      virtualDisplayGrace = nil
+      return true
     }
-    virtualDisplay = display
-    virtualDisplayRun = run
-    virtualDisplayOwnerKey = ownerKey ?? connectedMainKey
-    virtualDisplayRequest = request
-    virtualDisplayGrace = nil
-    stateLock.unlock()
-    return true
   }
 
   private func clearVirtualDisplay(run: Int) {
-    stateLock.lock()
-    if virtualDisplayRun == run {
-      virtualDisplay = nil
-      virtualDisplayRun = nil
-      virtualDisplayOwnerKey = nil
-      virtualDisplayRequest = nil
-      virtualDisplayGrace = nil
+    stateLock.withLock { _ in
+      if virtualDisplayRun == run {
+        virtualDisplay = nil
+        virtualDisplayRun = nil
+        virtualDisplayOwnerKey = nil
+        virtualDisplayRequest = nil
+        virtualDisplayGrace = nil
+      }
     }
-    stateLock.unlock()
   }
 
   private func discardVirtualDisplay(_ display: VirtualDisplay, run: Int) {
-    stateLock.lock()
-    if virtualDisplay === display, virtualDisplayRun == run {
-      virtualDisplay = nil
-      virtualDisplayRun = nil
-      virtualDisplayOwnerKey = nil
-      virtualDisplayRequest = nil
-      virtualDisplayGrace = nil
+    stateLock.withLock { _ in
+      if virtualDisplay === display, virtualDisplayRun == run {
+        virtualDisplay = nil
+        virtualDisplayRun = nil
+        virtualDisplayOwnerKey = nil
+        virtualDisplayRequest = nil
+        virtualDisplayGrace = nil
+      }
     }
-    stateLock.unlock()
     display.destroy()
   }
 
   private func takeVirtualDisplay(run: Int) -> VirtualDisplay? {
-    stateLock.lock()
-    defer { stateLock.unlock() }
-    guard virtualDisplayRun == run else { return nil }
-    let display = virtualDisplay
-    virtualDisplay = nil
-    virtualDisplayRun = nil
-    virtualDisplayOwnerKey = nil
-    virtualDisplayRequest = nil
-    virtualDisplayGrace = nil
-    return display
+    stateLock.withLock { _ in
+      guard virtualDisplayRun == run else { return nil }
+      let display = virtualDisplay
+      virtualDisplay = nil
+      virtualDisplayRun = nil
+      virtualDisplayOwnerKey = nil
+      virtualDisplayRequest = nil
+      virtualDisplayGrace = nil
+      return display
+    }
   }
 
   private func currentVirtualDisplay(run: Int) -> VirtualDisplay? {
-    stateLock.lock()
-    defer { stateLock.unlock() }
-    guard virtualDisplayRun == run else { return nil }
-    return virtualDisplay
+    stateLock.withLock { _ in
+      guard virtualDisplayRun == run else { return nil }
+      return virtualDisplay
+    }
   }
 
   private func ownsVirtualDisplay(ownerKey: Data, run: Int) -> Bool {
-    stateLock.lock()
-    defer { stateLock.unlock() }
-    return virtualDisplayRun == run && virtualDisplayOwnerKey == ownerKey
+    stateLock.withLock { _ in
+      return virtualDisplayRun == run && virtualDisplayOwnerKey == ownerKey
+    }
   }
 
   private func takeReusableVirtualDisplay(
     ownerKey: Data, request: DisplayRequest, run: Int
   ) -> VirtualDisplay? {
-    stateLock.lock()
-    defer { stateLock.unlock() }
-    guard isActive, activeRun == run, virtualDisplayRun == run,
-      let grace = virtualDisplayGrace,
-      grace.permitsReuse(
-        by: ownerKey, request: request, at: DispatchTime.now().uptimeNanoseconds)
-    else { return nil }
-    virtualDisplayGrace = nil
-    return virtualDisplay
+    stateLock.withLock { _ in
+      guard isActive, activeRun == run, virtualDisplayRun == run,
+        let grace = virtualDisplayGrace,
+        grace.permitsReuse(
+          by: ownerKey, request: request, at: DispatchTime.now().uptimeNanoseconds)
+      else { return nil }
+      virtualDisplayGrace = nil
+      return virtualDisplay
+    }
   }
 
   private func scheduleVirtualDisplayExpiry(display: VirtualDisplay, run: Int) {
-    stateLock.lock()
-    let disconnectedAt = DispatchTime.now().uptimeNanoseconds
-    guard let ownerKey = virtualDisplayOwnerKey, let request = virtualDisplayRequest else {
-      stateLock.unlock()
-      return
+    let scheduled: VirtualDisplayGrace? = stateLock.withLock { _ in
+      let disconnectedAt = DispatchTime.now().uptimeNanoseconds
+      guard let ownerKey = virtualDisplayOwnerKey, let request = virtualDisplayRequest,
+        virtualDisplay === display, virtualDisplayRun == run
+      else { return nil }
+      let grace = VirtualDisplayGrace(
+        ownerKey: ownerKey, request: request, disconnectedAtNanoseconds: disconnectedAt)
+      virtualDisplayGrace = grace
+      return grace
     }
-    let grace = VirtualDisplayGrace(
-      ownerKey: ownerKey, request: request, disconnectedAtNanoseconds: disconnectedAt)
-    guard virtualDisplay === display, virtualDisplayRun == run else {
-      stateLock.unlock()
-      return
-    }
-    virtualDisplayGrace = grace
-    stateLock.unlock()
+    guard let grace = scheduled else { return }
     scheduleVirtualDisplayExpiry(display: display, run: run, grace: grace)
   }
 
@@ -3178,102 +3149,101 @@ final class RemoteSessionModel: ObservableObject {
     ) { [weak self, weak display] in
       guard let self, let display else { return }
       let now = DispatchTime.now().uptimeNanoseconds
-      self.stateLock.lock()
-      guard self.virtualDisplay === display, self.virtualDisplayRun == run,
-        self.virtualDisplayGrace == grace
-      else {
-        self.stateLock.unlock()
-        return
+      enum Expiry { case superseded, notYet, expired }
+      let expiry: Expiry = self.stateLock.withLock { _ in
+        guard self.virtualDisplay === display, self.virtualDisplayRun == run,
+          self.virtualDisplayGrace == grace
+        else { return .superseded }
+        guard grace.isExpired(at: now) else { return .notYet }
+        self.virtualDisplay = nil
+        self.virtualDisplayRun = nil
+        self.virtualDisplayOwnerKey = nil
+        self.virtualDisplayRequest = nil
+        self.virtualDisplayGrace = nil
+        return .expired
       }
-      if !grace.isExpired(at: now) {
-        self.stateLock.unlock()
+      switch expiry {
+      case .superseded:
+        return
+      case .notYet:
         self.scheduleVirtualDisplayExpiry(display: display, run: run, grace: grace)
-        return
+      case .expired:
+        display.destroy()
       }
-      self.virtualDisplay = nil
-      self.virtualDisplayRun = nil
-      self.virtualDisplayOwnerKey = nil
-      self.virtualDisplayRequest = nil
-      self.virtualDisplayGrace = nil
-      self.stateLock.unlock()
-      display.destroy()
     }
   }
 
   private func installCaptureWait(
     _ task: Task<Void, Never>, semaphore: DispatchSemaphore, id: UUID, run: Int
   ) -> Bool {
-    stateLock.lock()
-    guard isActive, activeRun == run else {
-      stateLock.unlock()
-      return false
+    stateLock.withLock { _ in
+      guard isActive, activeRun == run else { return false }
+      captureWaitID = id
+      captureWaitCancellation = {
+        task.cancel()
+        semaphore.signal()
+      }
+      return true
     }
-    captureWaitID = id
-    captureWaitCancellation = {
-      task.cancel()
-      semaphore.signal()
-    }
-    stateLock.unlock()
-    return true
   }
 
   private func clearCaptureWait(id: UUID) {
-    stateLock.lock()
-    if captureWaitID == id {
-      captureWaitID = nil
-      captureWaitCancellation = nil
+    stateLock.withLock { _ in
+      if captureWaitID == id {
+        captureWaitID = nil
+        captureWaitCancellation = nil
+      }
     }
-    stateLock.unlock()
   }
 
   private func trackSocket(
     _ socket: SocketTransport, run: Int, expectedConnectGeneration: UInt64? = nil
   ) -> Bool {
-    stateLock.lock()
-    defer { stateLock.unlock() }
-    guard isActive, activeRun == run,
-      expectedConnectGeneration == nil || connectGeneration == expectedConnectGeneration
-    else {
-      socket.close()
-      return false
+    stateLock.withLock { _ in
+      guard isActive, activeRun == run,
+        expectedConnectGeneration == nil || connectGeneration == expectedConnectGeneration
+      else {
+        socket.close()
+        return false
+      }
+      activeSockets[ObjectIdentifier(socket)] = socket
+      return true
     }
-    activeSockets[ObjectIdentifier(socket)] = socket
-    return true
   }
 
   private func untrackSocket(_ socket: SocketTransport) {
-    stateLock.lock()
-    activeSockets.removeValue(forKey: ObjectIdentifier(socket))
-    if socketTransport === socket {
-      socketTransport = nil
-      recordConnection = nil
-      captureSender = nil
+    stateLock.withLock { _ in
+      activeSockets.removeValue(forKey: ObjectIdentifier(socket))
+      if socketTransport === socket {
+        socketTransport = nil
+        recordConnection = nil
+        captureSender = nil
+      }
     }
-    stateLock.unlock()
   }
 
   private func isInstalledSocket(_ socket: SocketTransport) -> Bool {
-    stateLock.lock()
-    defer { stateLock.unlock() }
-    return socketTransport === socket
+    stateLock.withLock { _ in
+      return socketTransport === socket
+    }
   }
 
   private func currentRun() -> Int {
-    stateLock.lock()
-    defer { stateLock.unlock() }
-    return activeRun
+    stateLock.withLock { _ in
+      return activeRun
+    }
   }
 
   private func isRunActive(_ run: Int) -> Bool {
-    stateLock.lock()
-    defer { stateLock.unlock() }
-    return isActive && activeRun == run
+    stateLock.withLock { _ in
+      return isActive && activeRun == run
+    }
   }
 
   private func isConnectGenerationCurrent(_ generation: UInt64) -> Bool {
-    stateLock.lock()
-    defer { stateLock.unlock() }
-    return connectGeneration == generation
+    stateLock.withLock { _ in
+      return connectGeneration == generation
+    }
   }
 
   private func publishPeers(
@@ -3290,12 +3260,13 @@ final class RemoteSessionModel: ObservableObject {
     expectedConnectGeneration: UInt64? = nil, interfaceName: String? = nil
   ) {
     DispatchQueue.main.async {
-      self.stateLock.lock()
-      let isCurrent = self.isActive && self.activeRun == run
-        && self.socketTransport === socket
-        && (expectedConnectGeneration == nil
-          || self.connectGeneration == expectedConnectGeneration)
-      self.stateLock.unlock()
+      let isCurrent = self.stateLock.withLock { _ in
+        let isCurrent = self.isActive && self.activeRun == run
+          && self.socketTransport === socket
+          && (expectedConnectGeneration == nil
+            || self.connectGeneration == expectedConnectGeneration)
+        return isCurrent
+      }
       guard isCurrent else { return }
       self.resetStatistics()
       self.connecting = false
@@ -3364,40 +3335,40 @@ final class RemoteSessionModel: ObservableObject {
     )
     DispatchQueue.main.async { [weak self] in
       guard let self, self.isRunActive(run) else { return }
-      self.stateLock.lock()
-      let identifier = ObjectIdentifier(socket)
-      guard self.activeSockets[identifier] != nil || self.socketTransport === socket else {
-        self.stateLock.unlock()
-        return
+      let closed: (Bool, ScreenCaptureSender?, VirtualDisplay?)? = self.stateLock.withLock { _ in
+        let identifier = ObjectIdentifier(socket)
+        guard self.activeSockets[identifier] != nil || self.socketTransport === socket else {
+          return nil
+        }
+        self.activeSockets.removeValue(forKey: identifier)
+        let intentional = self.intentionalSockets.remove(identifier) != nil
+        let isCurrentSocket = self.socketTransport === socket
+        guard isCurrentSocket || self.socketTransport == nil && self.connecting else {
+          return nil
+        }
+        if isCurrentSocket {
+          self.recordConnection = nil
+          self.socketTransport = nil
+        }
+        let sender = isCurrentSocket ? self.captureSender : nil
+        if isCurrentSocket { self.captureSender = nil }
+        let display: VirtualDisplay?
+        if isCurrentSocket, self.virtualDisplayRun == run,
+          self.settings.role != .secondary || intentional
+            || Self.isPeerRequestedDisconnect(error)
+        {
+          display = self.virtualDisplay
+          self.virtualDisplay = nil
+          self.virtualDisplayRun = nil
+          self.virtualDisplayOwnerKey = nil
+          self.virtualDisplayRequest = nil
+          self.virtualDisplayGrace = nil
+        } else {
+          display = nil
+        }
+        return (intentional, sender, display)
       }
-      self.activeSockets.removeValue(forKey: identifier)
-      let intentional = self.intentionalSockets.remove(identifier) != nil
-      let isCurrentSocket = self.socketTransport === socket
-      guard isCurrentSocket || self.socketTransport == nil && self.connecting else {
-        self.stateLock.unlock()
-        return
-      }
-      if isCurrentSocket {
-        self.recordConnection = nil
-        self.socketTransport = nil
-      }
-      let sender = isCurrentSocket ? self.captureSender : nil
-      if isCurrentSocket { self.captureSender = nil }
-      let display: VirtualDisplay?
-      if isCurrentSocket, self.virtualDisplayRun == run,
-        self.settings.role != .secondary || intentional
-          || Self.isPeerRequestedDisconnect(error)
-      {
-        display = self.virtualDisplay
-        self.virtualDisplay = nil
-        self.virtualDisplayRun = nil
-        self.virtualDisplayOwnerKey = nil
-        self.virtualDisplayRequest = nil
-        self.virtualDisplayGrace = nil
-      } else {
-        display = nil
-      }
-      self.stateLock.unlock()
+      guard let (intentional, sender, display) = closed else { return }
       self.stopClipboardPolling()
       sender?.stop()
       self.audioPlayer.stop()
@@ -3425,13 +3396,13 @@ final class RemoteSessionModel: ObservableObject {
     receiveRateWindowStart = DispatchTime.now().uptimeNanoseconds
     inputLatencyMedianText = "—"
     inputLatencyP95Text = "—"
-    inputMetricsLock.lock()
-    inputLatencyLedger.reset()
-    inputMetricsLock.unlock()
-    pendingInputSequenceLock.lock()
-    pendingSecondaryInputSequences.removeAll(keepingCapacity: true)
-    pendingSecondaryInputSequence = nil
-    pendingInputSequenceLock.unlock()
+    inputMetricsLock.withLock { _ in
+      inputLatencyLedger.reset()
+    }
+    pendingInputSequenceLock.withLock { _ in
+      pendingSecondaryInputSequences.removeAll(keepingCapacity: true)
+      pendingSecondaryInputSequence = nil
+    }
     mainDiagnosticReceived = 0
     mainDiagnosticAcked = 0
     let now = DispatchTime.now().uptimeNanoseconds
