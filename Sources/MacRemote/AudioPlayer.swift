@@ -119,11 +119,7 @@ final class AudioPlayer {
 
     engine.attach(sourceNode)
     do {
-      if #available(macOS 27.0, *) {
-        try engine.connectNode(sourceNode, to: engine.mainMixerNode, format: format)
-      } else {
-        engine.connect(sourceNode, to: engine.mainMixerNode, format: format)
-      }
+      engine.connect(sourceNode, to: engine.mainMixerNode, format: format)
       engine.prepare()
       try engine.start()
     } catch {

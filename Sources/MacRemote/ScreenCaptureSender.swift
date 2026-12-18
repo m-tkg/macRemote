@@ -287,39 +287,54 @@ final class ScreenCaptureSender: NSObject, SCStreamOutput, SCStreamDelegate {
   }
 
   private func applyAudioConfiguration(_ stream: SCStream, started capturesAudio: Bool) async {
+    if beginAudioUpdate(started: capturesAudio) { await reconcileAudioConfiguration(stream) }
+  }
+
+  /// Records the started state and claims the update slot if no update is running.
+  private func beginAudioUpdate(started capturesAudio: Bool) -> Bool {
     lock.lock()
+    defer { lock.unlock() }
     appliedCapturesAudio = capturesAudio
-    let startUpdate = !audioUpdateInFlight
-    if startUpdate { audioUpdateInFlight = true }
-    lock.unlock()
-    if startUpdate { await reconcileAudioConfiguration(stream) }
+    guard !audioUpdateInFlight else { return false }
+    audioUpdateInFlight = true
+    return true
+  }
+
+  /// The next configuration to apply, or nil (releasing the update slot) when none is needed.
+  private func nextAudioUpdate() -> (target: Bool, configuration: SCStreamConfiguration)? {
+    lock.lock()
+    defer { lock.unlock() }
+    let target = audioEnabled
+    guard !stopped, appliedCapturesAudio != target,
+      let configuration = makeStreamConfigurationLocked(capturesAudio: target)
+    else {
+      audioUpdateInFlight = false
+      return nil
+    }
+    return (target, configuration)
+  }
+
+  private func finishAudioUpdate(applied target: Bool?) {
+    lock.lock()
+    defer { lock.unlock() }
+    if let target {
+      appliedCapturesAudio = target
+    } else {
+      audioUpdateInFlight = false
+    }
   }
 
   /// Runs with `audioUpdateInFlight` set; clears it before returning.
   private func reconcileAudioConfiguration(_ stream: SCStream) async {
-    while true {
-      lock.lock()
-      let target = audioEnabled
-      guard !stopped, appliedCapturesAudio != target,
-        let configuration = makeStreamConfigurationLocked(capturesAudio: target)
-      else {
-        audioUpdateInFlight = false
-        lock.unlock()
-        break
-      }
-      lock.unlock()
+    while let update = nextAudioUpdate() {
       do {
-        try await stream.updateConfiguration(configuration)
-        lock.lock()
-        appliedCapturesAudio = target
-        lock.unlock()
+        try await stream.updateConfiguration(update.configuration)
+        finishAudioUpdate(applied: update.target)
       } catch {
         audioLogger.error(
           "failed to update audio capture configuration: \(error.localizedDescription, privacy: .public)"
         )
-        lock.lock()
-        audioUpdateInFlight = false
-        lock.unlock()
+        finishAudioUpdate(applied: nil)
         break
       }
     }
