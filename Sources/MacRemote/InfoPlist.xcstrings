@@ -34,6 +34,23 @@
           }
         }
       }
+    },
+    "NSAudioCaptureUsageDescription": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "macRemote plays the Secondary Mac's audio on the Main Mac."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "macRemote は Secondary の音声を Main で再生します。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

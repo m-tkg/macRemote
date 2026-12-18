@@ -20,6 +20,8 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.utilities</string>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>macRemote plays the Secondary Mac's audio on the Main Mac.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Find and connect to macRemote on your local network.</string>
 	<key>NSScreenCaptureUsageDescription</key>

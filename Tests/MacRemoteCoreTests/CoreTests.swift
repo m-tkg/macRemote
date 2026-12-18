@@ -863,7 +863,9 @@ final class CoreTests: MemoryStoreTestCase {
     let infoPlistURL = root.appendingPathComponent("Sources/MacRemote/InfoPlist.xcstrings")
     let infoPlist = try JSONSerialization.jsonObject(with: Data(contentsOf: infoPlistURL)) as! [String: Any]
     let infoStrings = try XCTUnwrap(infoPlist["strings"] as? [String: Any])
-    XCTAssertEqual(Set(infoStrings.keys), ["NSScreenCaptureUsageDescription", "NSLocalNetworkUsageDescription"])
+    XCTAssertEqual(
+      Set(infoStrings.keys),
+      ["NSScreenCaptureUsageDescription", "NSLocalNetworkUsageDescription", "NSAudioCaptureUsageDescription"])
     for catalog in [strings, infoStrings] {
       for (key, entry) in catalog {
         let localizations = try XCTUnwrap((entry as? [String: Any])?["localizations"] as? [String: Any])

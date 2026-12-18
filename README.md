@@ -2,7 +2,7 @@
 
 ## English
 
-macRemote shares and controls the display of two Macs connected over Thunderbolt Bridge, USB, or a local network. One Mac runs as **Main** and displays the screen of the other Mac, which runs as **Secondary**. Audio from the Secondary Mac can also be played on the Main Mac (mutes the Secondary Mac's output while streaming).
+macRemote shares and controls the display of two Macs connected over Thunderbolt Bridge, USB, or a local network. One Mac runs as **Main** and displays the screen of the other Mac, which runs as **Secondary**. Audio from the Secondary Mac can also be played on the Main Mac at the Main Mac's volume; the Secondary Mac stays silent meanwhile.
 
 ### Install and update
 
@@ -16,9 +16,9 @@ git tag v0.1.0 && git push origin v0.1.0
 
 ### Requirements
 
-- Two Apple silicon Macs running macOS 14 or later
+- Two Apple silicon Macs running macOS 26 or later
 - A Thunderbolt Bridge, USB network connection, or reachable local network
-- Accessibility (or PostEvent) permission for input control and Screen Recording permission for display capture
+- Accessibility (or PostEvent) permission for input control and Screen Recording permission for display capture, plus System Audio Recording permission on the Secondary Mac to forward audio
 
 ### Build
 
@@ -59,7 +59,7 @@ MIT. See [LICENSE](LICENSE).
 
 ## 日本語
 
-macRemote は、Thunderbolt Bridge、USB、または LAN で接続した2台の Mac の画面を共有し、操作するアプリです。一方を **Main**、画面を共有する側を **Secondary** として使います。Secondary の音声を Main で再生することもできます（送信中は Secondary の出力を自動でミュートします）。
+macRemote は、Thunderbolt Bridge、USB、または LAN で接続した2台の Mac の画面を共有し、操作するアプリです。一方を **Main**、画面を共有する側を **Secondary** として使います。Secondary の音声を Main の音量で再生することもできます（その間 Secondary からは音が出ません）。
 
 ### インストールとアップデート
 
@@ -73,9 +73,9 @@ git tag v0.1.0 && git push origin v0.1.0
 
 ### 動作環境
 
-- macOS 14 以降を搭載した Apple silicon Mac 2台
+- macOS 26 以降を搭載した Apple silicon Mac 2台
 - Thunderbolt Bridge、USB ネットワーク接続、または通信可能な LAN
-- 入力操作にはアクセシビリティ（または PostEvent）の許可、画面の取得には画面収録の許可
+- 入力操作にはアクセシビリティ（または PostEvent）の許可、画面の取得には画面収録の許可、音声の転送には Secondary でシステム音声の録音の許可
 
 ### ビルド
 

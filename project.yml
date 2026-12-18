@@ -5,12 +5,12 @@ packages:
     from: 1.3.0
 options:
   deploymentTarget:
-    macOS: '14.0'
+    macOS: '26.0'
   createIntermediateGroups: true
 settings:
   base:
     SWIFT_VERSION: '5.0'
-    MACOSX_DEPLOYMENT_TARGET: '14.0'
+    MACOSX_DEPLOYMENT_TARGET: '26.0'
     ARCHS: arm64
 targets:
   MacRemoteCore:
@@ -46,6 +46,7 @@ targets:
       properties:
         NSScreenCaptureUsageDescription: "macRemote shares the Secondary screen with the Main Mac."
         NSLocalNetworkUsageDescription: "Find and connect to macRemote on your local network."
+        NSAudioCaptureUsageDescription: "macRemote plays the Secondary Mac's audio on the Main Mac."
         LSApplicationCategoryType: public.app-category.utilities
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
@@ -56,8 +57,9 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_NSScreenCaptureUsageDescription: "macRemote shares the Secondary screen with the Main Mac."
         INFOPLIST_KEY_NSLocalNetworkUsageDescription: "Find and connect to macRemote on your local network."
+        INFOPLIST_KEY_NSAudioCaptureUsageDescription: "macRemote plays the Secondary Mac's audio on the Main Mac."
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.utilities
-        MARKETING_VERSION: 0.2.0
+        MARKETING_VERSION: 0.3.0
         CURRENT_PROJECT_VERSION: 1
   MacRemoteVirtualDisplay:
     configFiles:
