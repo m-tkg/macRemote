@@ -76,7 +76,6 @@ final class MobileSession: ObservableObject {
   private let audioPlayer = AudioPlayer()
   private let pasteboard = MobilePasteboard()
   private var clipboardState = ClipboardSyncState()
-  private var clipboardTimer: Timer?
   private let connectionQueue = DispatchQueue(label: "com.mtkg.macRemote.mobile.connection")
   private let sendQueue = DispatchQueue(label: "com.mtkg.macRemote.mobile.send")
   private let heartbeatQueue = DispatchQueue(label: "com.mtkg.macRemote.mobile.heartbeat")
@@ -242,7 +241,7 @@ final class MobileSession: ObservableObject {
       DispatchQueue.main.async { [weak self] in
         guard let self, self.isCurrent(generation) else { return }
         self.phase = .connected(peer.name)
-        self.beginForegroundSession(connection: connection, generation: generation)
+        self.beginForegroundSession()
       }
       try receive(
         connection: connection, socket: connected, generation: generation,
@@ -319,20 +318,17 @@ final class MobileSession: ObservableObject {
 
   // MARK: - Session on the main thread
 
-  private func beginForegroundSession(connection: RecordConnection, generation: UInt64) {
+  private func beginForegroundSession() {
     UIApplication.shared.isIdleTimerDisabled = true
     try? AVAudioSession.sharedInstance().setCategory(.playback, options: [.mixWithOthers])
     try? AVAudioSession.sharedInstance().setActive(true)
+    // The iOS pasteboard is never read in the background: every read of another app's or
+    // device's copy asks the user for permission. Text goes to the Mac only through the paste
+    // button, which grants access without asking.
     clipboardState.begin(changeCount: pasteboard.changeCount)
-    clipboardTimer?.invalidate()
-    clipboardTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-      self?.pollClipboard(connection: connection, generation: generation)
-    }
   }
 
   private func finishSession(error: Error?) {
-    clipboardTimer?.invalidate()
-    clipboardTimer = nil
     clipboardState = ClipboardSyncState()
     audioPlayer.stop()
     frameSink.clear()
@@ -363,16 +359,15 @@ final class MobileSession: ObservableObject {
     return "接続が切れました: \(error.localizedDescription)"
   }
 
-  private func pollClipboard(connection: RecordConnection, generation: UInt64) {
-    guard isCurrent(generation) else { return }
-    switch clipboardState.poll(pasteboard: pasteboard, enabled: clipboardEnabled) {
-    case .unchanged, .ignored:
-      break
-    case .tooLarge:
+  /// Puts text on the Mac's clipboard; called from the paste button.
+  func sendClipboard(_ text: String) {
+    guard isConnected, !text.isEmpty else { return }
+    guard let message = clipboardState.outgoing(text) else {
       status = "クリップボードが大きすぎるため送りませんでした"
-    case .send(let message):
-      sendQueue.async { try? connection.send(.clipboard, message.encoded) }
+      return
     }
+    send { connection in try connection.send(.clipboard, message.encoded) }
+    status = "Mac のクリップボードに送りました"
   }
 
   // MARK: - Receiving

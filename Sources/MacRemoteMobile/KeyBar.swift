@@ -1,6 +1,7 @@
 import MacRemoteCore
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 /// A text field that sends what is typed and keeps itself empty.
 ///
@@ -61,6 +62,57 @@ struct RemoteTextFieldView: UIViewRepresentable {
   }
 }
 
+/// The system paste button: reading through it never asks for permission.
+struct ClipboardSendButton: UIViewRepresentable {
+  let session: MobileSession
+
+  final class Target: UIView {
+    var onText: (String) -> Void = { _ in }
+
+    override init(frame: CGRect) {
+      super.init(frame: frame)
+      pasteConfiguration = UIPasteConfiguration(
+        acceptableTypeIdentifiers: [UTType.plainText.identifier, UTType.text.identifier])
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    override func canPaste(_ itemProviders: [NSItemProvider]) -> Bool { true }
+
+    override func paste(itemProviders: [NSItemProvider]) {
+      guard let provider = itemProviders.first(where: { $0.canLoadObject(ofClass: String.self) })
+      else { return }
+      _ = provider.loadObject(ofClass: String.self) { [weak self] text, _ in
+        guard let text else { return }
+        DispatchQueue.main.async { self?.onText(text) }
+      }
+    }
+  }
+
+  func makeUIView(context: Context) -> UIView {
+    let container = UIView()
+    let target = Target()
+    target.onText = { [weak session] text in session?.sendClipboard(text) }
+    container.addSubview(target)
+    let configuration = UIPasteControl.Configuration()
+    configuration.displayMode = .iconAndLabel
+    configuration.cornerStyle = .medium
+    let control = UIPasteControl(configuration: configuration)
+    control.target = target
+    control.translatesAutoresizingMaskIntoConstraints = false
+    container.addSubview(control)
+    NSLayoutConstraint.activate([
+      control.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+      control.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+      control.topAnchor.constraint(equalTo: container.topAnchor),
+      control.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+    ])
+    return container
+  }
+
+  func updateUIView(_ uiView: UIView, context: Context) {}
+}
+
 /// Keys the software keyboard lacks, shown above it with the text field.
 struct KeyBar: View {
   @ObservedObject var session: MobileSession
@@ -113,9 +165,16 @@ struct KeyBar: View {
         }
         .padding(.horizontal, 8)
       }
-      RemoteTextFieldView(session: session)
-        .frame(height: 34)
-        .padding(.horizontal, 8)
+      HStack(spacing: 8) {
+        RemoteTextFieldView(session: session)
+          .frame(height: 34)
+        if session.clipboardEnabled {
+          // Sends the iPhone or iPad clipboard to the Mac's clipboard.
+          ClipboardSendButton(session: session)
+            .frame(width: 110, height: 34)
+        }
+      }
+      .padding(.horizontal, 8)
     }
     .padding(.vertical, 6)
     .background(.bar)

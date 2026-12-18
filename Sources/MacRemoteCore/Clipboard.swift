@@ -128,6 +128,15 @@ public struct ClipboardSyncState {
     return .send(message)
   }
 
+  /// Makes a message for text the user chose to send, without reading the pasteboard.
+  public mutating func outgoing(_ text: String) -> ClipboardMessage? {
+    guard text.utf8.count <= ClipboardMessage.maximumTextBytes, nextSequence < UInt64.max,
+      let message = try? ClipboardMessage(sequence: nextSequence, text: text)
+    else { return nil }
+    nextSequence += 1
+    return message
+  }
+
   /// Applies a peer update and remembers its write to prevent an echo.
   @discardableResult
   public mutating func receive(

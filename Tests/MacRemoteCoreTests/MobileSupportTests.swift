@@ -124,4 +124,13 @@ final class MobileSupportTests: XCTestCase {
     XCTAssertEqual(selected.map(\.candidate.name), ["en0"])
     XCTAssertEqual(selected.first?.address, "192.0.2.20")
   }
+
+  func testOutgoingClipboardMessagesAdvanceTheSequence() throws {
+    var state = ClipboardSyncState()
+    state.begin(changeCount: 0)
+    let first = try XCTUnwrap(state.outgoing("one"))
+    let second = try XCTUnwrap(state.outgoing("two"))
+    XCTAssertEqual(first.sequence + 1, second.sequence)
+    XCTAssertNil(state.outgoing(String(repeating: "x", count: ClipboardMessage.maximumTextBytes + 1)))
+  }
 }

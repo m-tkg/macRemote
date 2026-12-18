@@ -120,7 +120,7 @@ private struct PeerListView: View {
         } footer: {
           Text("Secondary の Mac で macRemote を開き、設定の「iPhone・iPad から Wi-Fi で接続できるようにする」をオンにしてください。")
         }
-        Section("設定") {
+        Section {
           Toggle("音声を再生", isOn: $session.audioEnabled)
           Toggle("クリップボードを共有", isOn: $session.clipboardEnabled)
           Picker("画質", selection: $session.bitRateMbps) {
@@ -129,6 +129,10 @@ private struct PeerListView: View {
             Text("50 Mbps").tag(50)
             Text("100 Mbps").tag(100)
           }
+        } header: {
+          Text("設定")
+        } footer: {
+          Text("Mac でコピーした文字はこの端末のクリップボードに入ります。この端末から Mac へは、キーボードバーのペーストボタンで送ります。")
         }
         Section("操作") {
           Label("1本指でなぞる: カーソルを動かす", systemImage: "hand.point.up")
