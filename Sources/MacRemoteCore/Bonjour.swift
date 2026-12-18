@@ -11,26 +11,32 @@ public struct BonjourPeerRecord: Equatable {
   public let ready: Bool
   /// The IPv4 address the Secondary listens on.
   public let address: String
+  /// Whether the Secondary accepts a new display request during a session (v0.4.1 and later).
+  public let acceptsDisplayResize: Bool
 
   public init(
-    proto: UInt16 = protocolVersion, name: String, key: Data, ready: Bool, address: String
+    proto: UInt16 = protocolVersion, name: String, key: Data, ready: Bool, address: String,
+    acceptsDisplayResize: Bool = true
   ) {
     self.proto = proto
     self.name = name
     self.key = key
     self.ready = ready
     self.address = address
+    self.acceptsDisplayResize = acceptsDisplayResize
   }
 
   /// TXT entries; the name is shortened so every entry fits in 255 bytes.
   public var txtEntries: [String: String] {
-    [
+    var entries = [
       "v": String(proto),
       "n": Self.truncated(name, maximumBytes: 200),
       "k": key.base64EncodedString(),
       "r": ready ? "1" : "0",
       "a": address,
     ]
+    if acceptsDisplayResize { entries["f"] = "resize" }
+    return entries
   }
 
   /// DNS-SD TXT record bytes: length-prefixed `key=value` strings.
@@ -53,7 +59,11 @@ public struct BonjourPeerRecord: Equatable {
       let readyText = entries["r"], readyText == "0" || readyText == "1",
       let address = entries["a"], Self.isIPv4(address)
     else { throw RemoteError.invalidBeacon }
-    self.init(proto: proto, name: name, key: key, ready: readyText == "1", address: address)
+    // Feature flags are optional so records from v0.4.0 still decode.
+    let features = Set((entries["f"] ?? "").split(separator: ",").map(String.init))
+    self.init(
+      proto: proto, name: name, key: key, ready: readyText == "1", address: address,
+      acceptsDisplayResize: features.contains("resize"))
   }
 
   public var versionMatches: Bool { proto == protocolVersion }

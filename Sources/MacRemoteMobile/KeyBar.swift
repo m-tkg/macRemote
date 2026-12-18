@@ -151,6 +151,7 @@ struct KeyBar: View {
   var body: some View {
     VStack(spacing: 6) {
       ScrollView(.horizontal, showsIndicators: false) {
+        GlassEffectContainer(spacing: 6) {
         HStack(spacing: 6) {
           ForEach(modifiers) { key in
             let latched = session.latchedModifiers.contains(key.code)
@@ -163,7 +164,9 @@ struct KeyBar: View {
               .buttonStyle(KeyButtonStyle(highlighted: false))
           }
         }
+        }
         .padding(.horizontal, 8)
+        .padding(.vertical, 2)
       }
       HStack(spacing: 8) {
         RemoteTextFieldView(session: session)
@@ -189,10 +192,10 @@ private struct KeyButtonStyle: ButtonStyle {
       .font(.system(size: 15, weight: .medium))
       .frame(minWidth: 36, minHeight: 32)
       .padding(.horizontal, 4)
-      .background(
-        RoundedRectangle(cornerRadius: 6)
-          .fill(highlighted || configuration.isPressed
-                ? Color.accentColor.opacity(0.35) : Color(.secondarySystemBackground)))
       .foregroundStyle(.primary)
+      .glassEffect(
+        highlighted || configuration.isPressed
+          ? .regular.tint(.accentColor.opacity(0.5)).interactive() : .regular.interactive(),
+        in: .rect(cornerRadius: 8))
   }
 }

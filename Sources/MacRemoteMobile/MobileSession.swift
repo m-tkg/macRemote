@@ -60,6 +60,15 @@ final class MobileSession: ObservableObject {
 
   /// Receives decoded frames; the screen view installs its layer here.
   let frameSink = FrameSink()
+  /// The screen view, for commands such as resetting the zoom.
+  weak var screenView: RemoteScreenView?
+  @Published var keyboardVisible = false {
+    didSet {
+      guard oldValue != keyboardVisible, !keyboardVisible else { return }
+      releaseLatchedModifiers()
+      screenView?.becomeFirstResponder()
+    }
+  }
 
   private struct State {
     var generation: UInt64 = 0
@@ -153,6 +162,8 @@ final class MobileSession: ObservableObject {
     selectedDisplay = nil
     stream = nil
     currentPeerKey = peer.record.key
+    currentPeer = peer
+    sentRequest = request
     let videoSettings = self.videoSettings
     let audioEnabled = self.audioEnabled
     connectionQueue.async { [weak self] in
@@ -304,16 +315,49 @@ final class MobileSession: ObservableObject {
   }
 
   /// The virtual display size: the screen's pixels in landscape at Retina scale.
-  static func displayRequest() throws -> DisplayRequest {
-    guard let screen = UIApplication.shared.connectedScenes
-      .compactMap({ ($0 as? UIWindowScene)?.screen }).first
+  /// The virtual display size at Retina scale.
+  ///
+  /// iPad follows its window, which iPadOS 26 lets the user resize. iPhone always asks for its
+  /// screen in landscape, so turning the phone does not reshape the Mac's display.
+  static func displayRequest(windowSize: CGSize? = nil) throws -> DisplayRequest {
+    guard let scene = UIApplication.shared.connectedScenes
+      .compactMap({ $0 as? UIWindowScene }).first
     else { throw RemoteError.invalidRecord }
+    let screen = scene.screen
+    let refresh = UInt16(min(60, max(30, screen.maximumFramesPerSecond)))
+    if scene.traitCollection.userInterfaceIdiom == .pad {
+      let size = windowSize ?? scene.effectiveGeometry.coordinateSpace.bounds.size
+      let width = UInt32(min(4096, max(640, size.width.rounded(.down))))
+      let height = UInt32(min(4096, max(480, size.height.rounded(.down))))
+      return try DisplayRequest(width: width * 2, height: height * 2, scale: 2, refreshRate: refresh)
+    }
     let native = screen.nativeBounds.size
     let longSide = UInt32(max(native.width, native.height)) / 2
     let shortSide = UInt32(min(native.width, native.height)) / 2
-    let refresh = min(60, max(30, screen.maximumFramesPerSecond))
     return try DisplayRequest(
-      width: longSide * 2, height: shortSide * 2, scale: 2, refreshRate: UInt16(refresh))
+      width: longSide * 2, height: shortSide * 2, scale: 2, refreshRate: refresh)
+  }
+
+  // MARK: - Window size
+
+  private var currentPeer: MobilePeer?
+  private var sentRequest: DisplayRequest?
+  private var pendingResize: DispatchWorkItem?
+
+  /// Asks Secondary for a virtual display that fits the resized window, once resizing settles.
+  func windowSizeChanged(_ size: CGSize) {
+    guard isConnected, currentPeer?.record.acceptsDisplayResize == true,
+      let request = try? Self.displayRequest(windowSize: size)
+    else { return }
+    pendingResize?.cancel()
+    let work = DispatchWorkItem { [weak self] in
+      guard let self, self.isConnected, request != self.sentRequest else { return }
+      self.sentRequest = request
+      if self.selectedDisplay == .virtual { self.transitioning = true }
+      self.sendControl(.displayRequest(request))
+    }
+    pendingResize = work
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.8, execute: work)
   }
 
   // MARK: - Session on the main thread
@@ -336,6 +380,11 @@ final class MobileSession: ObservableObject {
     try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     approvalSAS = nil
     latchedModifiers = []
+    keyboardVisible = false
+    pendingResize?.cancel()
+    pendingResize = nil
+    currentPeer = nil
+    sentRequest = nil
     phase = .idle
     stream = nil
     displays = []

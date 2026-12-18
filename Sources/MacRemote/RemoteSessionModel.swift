@@ -2250,6 +2250,9 @@ final class RemoteSessionModel: ObservableObject {
       inputReplayer.suspend(timestamp: DispatchTime.now().uptimeNanoseconds)
     }
     startClipboardPolling(connection: connection, run: run)
+    // Main may ask for a new virtual display size mid-session, for example when an iPad window
+    // is resized.
+    var currentRequest = request
     var secondaryLastRecord = "none"
     do {
       while isRunActive(run) {
@@ -2309,19 +2312,20 @@ final class RemoteSessionModel: ObservableObject {
             draftSettings.hevcBitrateMbps = captureState.bitRateSnapshot()
             draftSettings.maximumInFlight = captureState.maximumInFlightSnapshot()
             let updatedSettings = draftSettings
+            let activeRequest = currentRequest
             if captureState.hasPendingSelection() {
               displayQueue.asyncAfter(deadline: .now() + .milliseconds(100)) { [weak self] in
                 guard let self, captureState.accepts(revision), self.isRunActive(run) else { return }
                 self.reconfigureSecondary(
                   requested: currentSelection, revision: revision, captureState: captureState,
-                  request: request, list: list, connection: connection, socket: socket,
+                  request: activeRequest, list: list, connection: connection, socket: socket,
                   settings: updatedSettings, run: run)
               }
             } else {
               displayQueue.asyncAfter(deadline: .now() + .milliseconds(100)) { [weak self] in
                 guard let self, captureState.accepts(revision), self.isRunActive(run) else { return }
                 self.reconfigureSecondaryVideo(
-                  revision: revision, captureState: captureState, request: request,
+                  revision: revision, captureState: captureState, request: activeRequest,
                   connection: connection, socket: socket, settings: updatedSettings, run: run)
               }
             }
@@ -2337,20 +2341,19 @@ final class RemoteSessionModel: ObservableObject {
         case .bye:
           throw PeerRequestedDisconnect()
         case .selectDisplay(let requested):
-          let latestList = (try? currentDisplayList()) ?? initialList
-          let revision = captureState.request(requested, list: latestList)
-          var draftSettings = settings
-          draftSettings.compression = captureState.compressionSnapshot()
-          draftSettings.hevcBitrateMbps = captureState.bitRateSnapshot()
-          draftSettings.maximumInFlight = captureState.maximumInFlightSnapshot()
-          let updatedSettings = draftSettings
-          displayQueue.asyncAfter(deadline: .now() + .milliseconds(100)) { [weak self] in
-            guard let self, captureState.accepts(revision), self.isRunActive(run) else { return }
-            self.reconfigureSecondary(
-              requested: captureState.snapshot().0 ?? requested, revision: revision,
-              captureState: captureState, request: request, list: latestList,
-              connection: connection, socket: socket, settings: updatedSettings, run: run)
-          }
+          scheduleSecondaryReconfiguration(
+            requested, captureState: captureState, request: currentRequest,
+            initialList: initialList, connection: connection, socket: socket,
+            settings: settings, run: run)
+        case .displayRequest(let newRequest):
+          guard newRequest != currentRequest else { break }
+          currentRequest = newRequest
+          // Only the virtual display follows Main's size; a physical display keeps its own.
+          guard captureState.snapshot().0 == .virtual else { break }
+          scheduleSecondaryReconfiguration(
+            .virtual, captureState: captureState, request: newRequest,
+            initialList: initialList, connection: connection, socket: socket,
+            settings: settings, run: run)
         default:
           throw RemoteError.invalidRecord
         }
@@ -2367,6 +2370,26 @@ final class RemoteSessionModel: ObservableObject {
       return unexpected
     }
     return false
+  }
+
+  private func scheduleSecondaryReconfiguration(
+    _ requested: DisplaySelection, captureState: SecondaryCaptureState, request: DisplayRequest,
+    initialList: DisplayList, connection: RecordConnection, socket: SocketTransport,
+    settings: SessionSettings, run: Int
+  ) {
+    let latestList = (try? currentDisplayList()) ?? initialList
+    let revision = captureState.request(requested, list: latestList)
+    var updatedSettings = settings
+    updatedSettings.compression = captureState.compressionSnapshot()
+    updatedSettings.hevcBitrateMbps = captureState.bitRateSnapshot()
+    updatedSettings.maximumInFlight = captureState.maximumInFlightSnapshot()
+    displayQueue.asyncAfter(deadline: .now() + .milliseconds(100)) { [weak self] in
+      guard let self, captureState.accepts(revision), self.isRunActive(run) else { return }
+      self.reconfigureSecondary(
+        requested: captureState.snapshot().0 ?? requested, revision: revision,
+        captureState: captureState, request: request, list: latestList,
+        connection: connection, socket: socket, settings: updatedSettings, run: run)
+    }
   }
 
   private func reconfigureSecondary(

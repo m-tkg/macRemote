@@ -18,25 +18,60 @@ struct MacRemoteMobileApp: App {
       default: break
       }
     }
+    .commands {
+      // One window is enough, and Command-N belongs to the Mac.
+      CommandGroup(replacing: .newItem) {}
+      SessionCommands(session: session)
+    }
   }
 }
 
-/// Lets SwiftUI controls reach the UIKit screen view.
-final class ScreenController {
-  weak var view: RemoteScreenView?
+/// The iPadOS menu bar. Shortcuts use Control-Command, which is never sent to the Mac.
+private struct SessionCommands: Commands {
+  @ObservedObject var session: MobileSession
+
+  var body: some Commands {
+    CommandMenu("接続") {
+      Picker("画面", selection: Binding(
+        get: { session.selectedDisplay ?? .virtual },
+        set: { session.selectDisplay($0) })
+      ) {
+        Text("この端末に合わせた画面").tag(DisplaySelection.virtual)
+        ForEach(session.displays) { display in
+          Text(display.name.isEmpty ? "画面 \(display.id)" : display.name)
+            .tag(DisplaySelection.physical(displayID: display.id))
+        }
+      }
+      .disabled(!session.isConnected)
+      Divider()
+      Toggle("キーボードバーを表示", isOn: $session.keyboardVisible)
+        .keyboardShortcut("k", modifiers: [.control, .command])
+        .disabled(!session.isConnected)
+      Button("拡大を元に戻す") { session.screenView?.resetZoom() }
+        .keyboardShortcut("0", modifiers: [.control, .command])
+        .disabled(!session.isConnected)
+      Divider()
+      Toggle("音声を再生", isOn: $session.audioEnabled)
+      Toggle("クリップボードを共有", isOn: $session.clipboardEnabled)
+      Divider()
+      Button("切断") { session.disconnect() }
+        .keyboardShortcut("d", modifiers: [.control, .command])
+        .disabled(session.phase == .idle)
+    }
+  }
 }
 
 struct RemoteScreen: UIViewRepresentable {
   @ObservedObject var session: MobileSession
-  let controller: ScreenController
 
   func makeUIView(context: Context) -> RemoteScreenView {
     let view = RemoteScreenView()
     view.onInput = { [weak session] event in session?.send(event) }
     view.latchedFlags = { [weak session] in session?.latchedFlags ?? 0 }
     view.onActionFinished = { [weak session] in session?.releaseLatchedModifiers() }
+    view.onWindowSizeChange = { [weak session] size in session?.windowSizeChanged(size) }
     session.frameSink.attach(view.displayLayer)
-    controller.view = view
+    session.screenView = view
     return view
   }
 
@@ -164,17 +199,17 @@ private struct ConnectingView: View {
 
 private struct ConnectedView: View {
   @ObservedObject var session: MobileSession
-  @State private var controller = ScreenController()
-  @State private var keyboardVisible = false
   @State private var showsStatus = false
 
   var body: some View {
     VStack(spacing: 0) {
-      RemoteScreen(session: session, controller: controller)
-        .ignoresSafeArea(edges: keyboardVisible ? [.top, .horizontal] : .all)
+      RemoteScreen(session: session)
+        .ignoresSafeArea(edges: session.keyboardVisible ? [.top, .horizontal] : .all)
         .overlay {
           if session.transitioning {
-            ProgressView().tint(.white)
+            ProgressView()
+              .padding(14)
+              .glassEffect(.regular, in: .circle)
           }
         }
         .overlay(alignment: .topTrailing) { controls }
@@ -182,13 +217,13 @@ private struct ConnectedView: View {
           if showsStatus, let status = session.status {
             Text(status)
               .font(.footnote)
-              .padding(.horizontal, 12).padding(.vertical, 6)
-              .background(.thinMaterial, in: Capsule())
+              .padding(.horizontal, 14).padding(.vertical, 8)
+              .glassEffect(.regular, in: .capsule)
               .padding(.top, 8)
               .transition(.opacity)
           }
         }
-      if keyboardVisible {
+      if session.keyboardVisible {
         KeyBar(session: session)
       }
     }
@@ -202,44 +237,42 @@ private struct ConnectedView: View {
         withAnimation { showsStatus = false }
       }
     }
-    .onChange(of: keyboardVisible) { _, visible in
-      if !visible {
-        session.releaseLatchedModifiers()
-        controller.view?.becomeFirstResponder()
-      }
-    }
   }
 
   private var controls: some View {
-    HStack(spacing: 10) {
-      Button {
-        keyboardVisible.toggle()
-      } label: {
-        Image(systemName: keyboardVisible ? "keyboard.chevron.compact.down" : "keyboard")
-      }
-      Menu {
-        Picker("画面", selection: Binding(
-          get: { session.selectedDisplay ?? .virtual },
-          set: { session.selectDisplay($0) })
-        ) {
-          Text("この端末に合わせた画面").tag(DisplaySelection.virtual)
-          ForEach(session.displays) { display in
-            Text(display.name.isEmpty ? "画面 \(display.id)" : display.name)
-              .tag(DisplaySelection.physical(displayID: display.id))
-          }
+    GlassEffectContainer(spacing: 8) {
+      HStack(spacing: 8) {
+        Button {
+          session.keyboardVisible.toggle()
+        } label: {
+          Image(systemName: session.keyboardVisible ? "keyboard.chevron.compact.down" : "keyboard")
+            .frame(width: 36, height: 36)
         }
-        Toggle("音声を再生", isOn: $session.audioEnabled)
-        Toggle("クリップボードを共有", isOn: $session.clipboardEnabled)
-        Button("拡大を元に戻す") { controller.view?.resetZoom() }
-        Button("切断", role: .destructive) { session.disconnect() }
-      } label: {
-        Image(systemName: "ellipsis.circle")
+        .glassEffect(.regular.interactive(), in: .circle)
+        Menu {
+          Picker("画面", selection: Binding(
+            get: { session.selectedDisplay ?? .virtual },
+            set: { session.selectDisplay($0) })
+          ) {
+            Text("この端末に合わせた画面").tag(DisplaySelection.virtual)
+            ForEach(session.displays) { display in
+              Text(display.name.isEmpty ? "画面 \(display.id)" : display.name)
+                .tag(DisplaySelection.physical(displayID: display.id))
+            }
+          }
+          Toggle("音声を再生", isOn: $session.audioEnabled)
+          Toggle("クリップボードを共有", isOn: $session.clipboardEnabled)
+          Button("拡大を元に戻す") { session.screenView?.resetZoom() }
+          Button("切断", role: .destructive) { session.disconnect() }
+        } label: {
+          Image(systemName: "ellipsis")
+            .frame(width: 36, height: 36)
+        }
+        .glassEffect(.regular.interactive(), in: .circle)
       }
     }
     .font(.title3)
-    .padding(8)
-    .background(.ultraThinMaterial, in: Capsule())
+    .foregroundStyle(.primary)
     .padding(10)
-    .opacity(0.8)
   }
 }

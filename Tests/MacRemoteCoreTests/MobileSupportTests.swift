@@ -46,6 +46,11 @@ final class MobileSupportTests: XCTestCase {
     let decoded = try BonjourPeerRecord(txtEntries: record.txtEntries)
     XCTAssertEqual(decoded, record)
     XCTAssertTrue(decoded.versionMatches)
+    XCTAssertTrue(decoded.acceptsDisplayResize)
+    // A v0.4.0 record has no feature flags.
+    var oldEntries = record.txtEntries
+    oldEntries["f"] = nil
+    XCTAssertFalse(try BonjourPeerRecord(txtEntries: oldEntries).acceptsDisplayResize)
 
     // TXT bytes are length-prefixed key=value strings.
     var entries: [String: String] = [:]

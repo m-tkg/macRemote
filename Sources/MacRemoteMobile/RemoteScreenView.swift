@@ -14,6 +14,9 @@ final class RemoteScreenView: UIView, UIGestureRecognizerDelegate, UIPointerInte
   /// Called after a click or key so the on-screen key bar can release latched modifiers.
   var onActionFinished: () -> Void = {}
   var inputEnabled = true
+  /// Reports the window size when it changes, for example when an iPad window is resized.
+  var onWindowSizeChange: (CGSize) -> Void = { _ in }
+  private var reportedWindowSize: CGSize?
 
   var stream: StreamStart? {
     didSet {
@@ -109,6 +112,11 @@ final class RemoteScreenView: UIView, UIGestureRecognizerDelegate, UIPointerInte
 
   override func layoutSubviews() {
     super.layoutSubviews()
+    // The window, not this view, sets the size: the key bar must not reshape the Mac's display.
+    if let size = window?.bounds.size, size != reportedWindowSize {
+      if reportedWindowSize != nil { onWindowSizeChange(size) }
+      reportedWindowSize = size
+    }
     let fit = fitRect
     clampOffset()
     CATransaction.begin()
@@ -470,6 +478,10 @@ final class RemoteScreenView: UIView, UIGestureRecognizerDelegate, UIPointerInte
       } else if let flag = MacKeyCode.modifierFlag(for: code) {
         hardwareFlags |= flag
         sendInput(.flagsChanged(timestamp: now, code: code, isDown: true, flags: currentFlags))
+      } else if Self.isLocalShortcut(key.modifierFlags) {
+        // Control-Command shortcuts belong to this app's menu, as on the Mac version.
+        sendInput(.allKeysUp(timestamp: now))
+        unhandled.insert(press)
       } else {
         heldKeys.insert(code)
         sendInput(.key(timestamp: now, code: code, isDown: true, flags: currentFlags, isRepeat: false))
@@ -501,6 +513,10 @@ final class RemoteScreenView: UIView, UIGestureRecognizerDelegate, UIPointerInte
       keyUp(code)
     }
     if !unhandled.isEmpty { super.pressesCancelled(unhandled, with: event) }
+  }
+
+  static func isLocalShortcut(_ flags: UIKeyModifierFlags) -> Bool {
+    flags.contains(.control) && flags.contains(.command)
   }
 
   private func keyUp(_ code: UInt16) {
