@@ -24,6 +24,8 @@ struct SessionSettings: Equatable {
   var clipboardSharingEnabled: Bool
   var audioSharingEnabled: Bool = true
   var hevcBitrateMbps: Int = 0
+  /// Secondary also listens on Wi-Fi and wired LAN for iPhone and iPad, and advertises over Bonjour.
+  var mobileAccessEnabled: Bool = false
 }
 
 final class AppSettings: ObservableObject {
@@ -57,6 +59,10 @@ final class AppSettings: ObservableObject {
     didSet { defaults.set(audioSharingEnabled, forKey: "audioSharingEnabled") }
   }
 
+  @Published var mobileAccessEnabled: Bool {
+    didSet { defaults.set(mobileAccessEnabled, forKey: "mobileAccessEnabled") }
+  }
+
   @Published var showStatisticsOverlay: Bool {
     didSet { defaults.set(showStatisticsOverlay, forKey: "showStatisticsOverlay") }
   }
@@ -69,7 +75,8 @@ final class AppSettings: ObservableObject {
       maximumInFlight: min(3, max(1, maximumInFlight)),
       clipboardSharingEnabled: clipboardSharingEnabled,
       audioSharingEnabled: audioSharingEnabled,
-      hevcBitrateMbps: [0, 20, 50, 100].contains(hevcBitrateMbps) ? hevcBitrateMbps : 0)
+      hevcBitrateMbps: [0, 20, 50, 100].contains(hevcBitrateMbps) ? hevcBitrateMbps : 0,
+      mobileAccessEnabled: mobileAccessEnabled)
   }
 
   func bind(to model: RemoteSessionModel, refreshInterfaceOptions: Bool) -> Set<AnyCancellable> {
@@ -78,6 +85,12 @@ final class AppSettings: ObservableObject {
       guard let self, let model else { return }
       var updated = self.snapshot
       updated.role = role
+      model.restart(settings: updated)
+    })
+    subscriptions.insert($mobileAccessEnabled.dropFirst().sink { [weak self, weak model] enabled in
+      guard let self, let model, self.role == .secondary else { return }
+      var updated = self.snapshot
+      updated.mobileAccessEnabled = enabled
       model.restart(settings: updated)
     })
     subscriptions.insert($compression.dropFirst().sink { [weak self, weak model] compression in
@@ -135,6 +148,7 @@ final class AppSettings: ObservableObject {
     clipboardSharingEnabled = defaults.object(forKey: "clipboardSharingEnabled") as? Bool ?? true
     audioSharingEnabled = defaults.object(forKey: "audioSharingEnabled") as? Bool ?? true
     showStatisticsOverlay = defaults.object(forKey: "showStatisticsOverlay") as? Bool ?? false
+    mobileAccessEnabled = defaults.object(forKey: "mobileAccessEnabled") as? Bool ?? false
   }
 
   private var normalizedInterfaceName: String {

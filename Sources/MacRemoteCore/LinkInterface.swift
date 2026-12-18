@@ -1,7 +1,9 @@
 import Darwin
-import CoreWLAN
 import Foundation
+#if os(macOS)
+import CoreWLAN
 import SystemConfiguration
+#endif
 
 /// Identifies the interface used for binding and IPv4 discovery.
 public struct LinkInterface {
@@ -26,6 +28,7 @@ public struct LinkInterface {
   /// Returns the current interfaces with IPv4 addresses and their link properties.
   /// Selection stays separate so callers can inject synthetic inventories in tests.
   public static func systemCandidates() -> [NetworkInterfaceCandidate] {
+    #if os(macOS)
     guard let defaultRouteNames = Self.defaultRouteInterfaceNames() else { return [] }
     let wirelessNames = Set(CWWiFiClient.shared().interfaces()?.compactMap(\.interfaceName) ?? [])
     var kindsByName: [String: NetworkInterfaceKind] = [:]
@@ -47,6 +50,12 @@ public struct LinkInterface {
         kindsByName[name] = .wiredLAN
       }
     }
+    #else
+    // iOS has no SystemConfiguration interface inventory: en0 is Wi-Fi on iPhone and iPad.
+    let defaultRouteNames: Set<String> = ["en0"]
+    let wirelessNames: Set<String> = ["en0"]
+    let kindsByName: [String: NetworkInterfaceKind] = ["en0": .wifi]
+    #endif
     var records: [NetworkInterfaceAddressRecord] = []
     var head: UnsafeMutablePointer<ifaddrs>?
     guard getifaddrs(&head) == 0 else { return [] }
@@ -235,6 +244,7 @@ public struct LinkInterface {
     NetworkInterfaceInventory.defaultRouteInterfaceNames(globalIPv4: value, serviceIPv4Values: [])
   }
 
+  #if os(macOS)
   private static func defaultRouteInterfaceNames() -> Set<String>? {
     guard let store = SCDynamicStoreCreate(
       nil, "com.mtkg.macRemote.interface-resolver" as CFString, nil, nil) else { return nil }
@@ -257,6 +267,7 @@ public struct LinkInterface {
   static func isExpectedMissingDynamicStoreKeyList(_ status: Int32) -> Bool {
     status == kSCStatusNoKey || status == kSCStatusOK
   }
+  #endif
 }
 
 private func linkIPv4String(_ address: in_addr) -> String? {

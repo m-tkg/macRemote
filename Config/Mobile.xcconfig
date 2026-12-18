@@ -1,0 +1,6 @@
+// The iPhone and iPad app is signed automatically with the team in MR_OTA_TEAM,
+// set in the git-ignored Config/Local.xcconfig.
+#include "Base.xcconfig"
+CODE_SIGN_STYLE = Automatic
+CODE_SIGN_IDENTITY = Apple Development
+DEVELOPMENT_TEAM = $(MR_OTA_TEAM)

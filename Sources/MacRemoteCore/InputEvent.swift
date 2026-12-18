@@ -37,6 +37,36 @@ public enum InputEvent: Equatable {
     timestamp: UInt64, deltaX: Int32, deltaY: Int32, isPrecise: Bool,
     phase: UInt8, momentumPhase: UInt8)
   case allKeysUp(timestamp: UInt64)
+  /// Text typed with a software keyboard, inserted on Secondary as Unicode characters.
+  case text(timestamp: UInt64, String)
+
+  /// The most UTF-8 bytes one text event may carry.
+  public static let maximumTextBytes = 1024
+
+  /// Whether a string can travel in one text event: bounded, nonempty, and free of controls.
+  public static func isValidText(_ text: String) -> Bool {
+    let byteCount = text.utf8.count
+    return byteCount > 0 && byteCount <= maximumTextBytes
+      && !text.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })
+  }
+
+  /// Splits text into valid text events, dropping control characters.
+  public static func textEvents(_ text: String, timestamp: UInt64) -> [InputEvent] {
+    var events: [InputEvent] = []
+    var chunk = ""
+    for character in text {
+      guard !character.unicodeScalars.contains(where: {
+        CharacterSet.controlCharacters.contains($0)
+      }) else { continue }
+      if chunk.utf8.count + String(character).utf8.count > maximumTextBytes {
+        events.append(.text(timestamp: timestamp, chunk))
+        chunk = ""
+      }
+      chunk.append(character)
+    }
+    if !chunk.isEmpty, isValidText(chunk) { events.append(.text(timestamp: timestamp, chunk)) }
+    return events
+  }
 
   public enum PointerKind: UInt8, Equatable {
     case move = 0
@@ -58,7 +88,8 @@ public enum InputEvent: Equatable {
     switch self {
     case .key(let timestamp, _, _, _, _), .flagsChanged(let timestamp, _, _, _),
       .pointer(let timestamp, _, _, _, _, _),
-      .scroll(let timestamp, _, _, _, _, _), .allKeysUp(let timestamp):
+      .scroll(let timestamp, _, _, _, _, _), .allKeysUp(let timestamp),
+      .text(let timestamp, _):
       return timestamp
     }
   }
@@ -99,6 +130,12 @@ public enum InputEvent: Equatable {
     case .allKeysUp(let time):
       data.append(3)
       data.appendUInt64(time)
+    case .text(let time, let text):
+      let bytes = Data(text.utf8)
+      data.append(5)
+      data.appendUInt64(time)
+      data.appendBE(UInt16(clamping: bytes.count))
+      data.append(bytes)
     }
     return data
   }
@@ -158,6 +195,12 @@ public enum InputEvent: Equatable {
         phase: bytes[18], momentumPhase: bytes[19])
     case 3 where bytes.count == 9:
       return .allKeysUp(timestamp: read64(bytes, 1))
+    case 5 where bytes.count >= 11:
+      let length = Int(read16(bytes, 9))
+      guard bytes.count == 11 + length,
+        let text = String(bytes: bytes[11...], encoding: .utf8), isValidText(text)
+      else { throw RemoteError.invalidRecord }
+      return .text(timestamp: read64(bytes, 1), text)
     default:
       throw RemoteError.invalidRecord
     }
@@ -270,6 +313,8 @@ public struct PressedInputState: Equatable {
       case .leftUp, .rightUp, .otherUp: buttons.remove(button)
       case .move, .leftDrag, .rightDrag, .otherDrag: break
       }
+    case .text:
+      break
     case .allKeysUp:
       keys.removeAll()
       modifiers.removeAll()

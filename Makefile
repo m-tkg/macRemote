@@ -1,4 +1,4 @@
-.PHONY: gen build test probe release install deploy zip
+.PHONY: gen build test probe release install deploy zip ios ota ota-build
 
 PROJECT := MacRemote.xcodeproj
 LOCAL_CONFIG := Config/Local.xcconfig
@@ -51,6 +51,16 @@ deploy:
 	$(MAKE) release
 	ssh "$(SECONDARY)" 'mkdir -p /Applications/MacRemote.app'
 	rsync -a --delete build/Release/MacRemote.app/ "$(SECONDARY):/Applications/MacRemote.app/"
+
+ios: gen
+	xcodebuild -project $(PROJECT) -scheme MacRemoteMobile -destination 'generic/platform=iOS' -configuration Debug build CODE_SIGNING_ALLOWED=NO $(VERSION_SETTINGS)
+
+# Ad-hoc OTA build of the iPhone/iPad app; see Scripts/ota.sh for the Local.xcconfig settings.
+ota:
+	Scripts/ota.sh
+
+ota-build:
+	Scripts/ota.sh --no-deploy
 
 zip: release
 	ditto -c -k --keepParent build/Release/MacRemote.app build/MacRemote.zip

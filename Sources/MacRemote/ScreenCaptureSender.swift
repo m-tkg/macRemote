@@ -179,7 +179,7 @@ final class ScreenCaptureSender: NSObject, SCStreamOutput, SCStreamDelegate {
         let streamStart = try StreamStart(
           width: UInt32(pixelWidth), height: UInt32(pixelHeight), compression: compression)
         try sendQueue.sync {
-          try connection.send(.control, ControlMessage.streamStart(streamStart).encoded)
+          try self.connection.send(.control, ControlMessage.streamStart(streamStart).encoded)
         }
         self.logger.info(
           "capture minimumFrameInterval=\(configuration.minimumFrameInterval.seconds, privacy: .public)s queueDepth=\(configuration.queueDepth, privacy: .public) displayRefreshHz=\(refresh, privacy: .public) reportedRefreshHz=\(reportedRefresh, privacy: .public) pixelWidth=\(pixelWidth, privacy: .public) pixelHeight=\(pixelHeight, privacy: .public)"

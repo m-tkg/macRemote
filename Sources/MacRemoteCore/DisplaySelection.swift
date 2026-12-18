@@ -77,7 +77,7 @@ public struct DisplayList: Equatable {
   }
 }
 
-public enum DisplaySelection: Equatable {
+public enum DisplaySelection: Hashable {
   case physical(displayID: UInt32)
   case virtual
 

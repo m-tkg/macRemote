@@ -52,6 +52,10 @@ final class InputReplayer {
     if case .pointer(_, _, let x, let y, _, _) = input {
       guard x < pixelWidth, y < pixelHeight else { throw RemoteError.invalidRecord }
     }
+    if case .text(_, let text) = input {
+      for event in Self.textEvents(text) { poster.post(event) }
+      return
+    }
     guard let event = makeEvent(input) else { return }
     poster.post(event)
     pressed.apply(input)
@@ -65,6 +69,30 @@ final class InputReplayer {
     for event in pressed.releaseAll(timestamp: timestamp) {
       if let cgEvent = makeEvent(event) { poster.post(cgEvent) }
     }
+  }
+
+  /// Key-down and key-up pairs carrying the text, at most 16 UTF-16 units each.
+  static func textEvents(_ text: String) -> [CGEvent] {
+    let units = Array(text.utf16)
+    var events: [CGEvent] = []
+    var start = 0
+    while start < units.count {
+      var end = min(units.count, start + 16)
+      // Keep surrogate pairs together.
+      if end < units.count, UTF16.isLeadSurrogate(units[end - 1]) { end -= 1 }
+      let chunk = Array(units[start..<end])
+      for isDown in [true, false] {
+        guard let event = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: isDown)
+        else { continue }
+        event.flags = []
+        chunk.withUnsafeBufferPointer { buffer in
+          event.keyboardSetUnicodeString(stringLength: buffer.count, unicodeString: buffer.baseAddress)
+        }
+        events.append(event)
+      }
+      start = end
+    }
+    return events
   }
 
   private func makeEvent(_ input: InputEvent) -> CGEvent? {
@@ -124,7 +152,7 @@ final class InputReplayer {
       event.setIntegerValueField(.scrollWheelEventIsContinuous, value: precise ? 1 : 0)
       event.flags = CGEventFlags(rawValue: pressed.modifierFlags)
       return event
-    case .allKeysUp: return nil
+    case .allKeysUp, .text: return nil
     }
   }
 }

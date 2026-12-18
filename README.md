@@ -49,6 +49,21 @@ The optional `make install`, `make deploy`, and `make zip` targets also build a 
 3. Use **Explore** on both Macs to find a peer, or select a discovered peer from the Main Mac's list.
 4. Confirm the pairing code shown on both Macs.
 
+### iPhone and iPad
+
+An iPhone and iPad app can act as **Main** over Wi-Fi. On the Secondary Mac, turn on **Allow iPhone and iPad to connect over Wi-Fi**; the Mac then also listens on its LAN connection and advertises itself over Bonjour (`_macremote._tcp`). Open the app on the same network, choose the Mac, and confirm the pairing code on both devices.
+
+Touch works like a trackpad: drag one finger to move the pointer, tap to click, tap and then drag to drag, tap with two fingers to right-click, drag two fingers to scroll, and pinch to zoom the local view. The keyboard button shows a text field and keys such as ⌘, ⌥, ⌃, esc and the arrows; text, including Japanese input, is typed on the Mac as entered. An iPad trackpad, mouse or hardware keyboard controls the Mac directly.
+
+The app is distributed ad hoc over the air, so it installs only on devices registered with the signing team. `make ota` builds and deploys it, and `make ota-build` only builds it into `build/ota`. Set these in `Config/Local.xcconfig` (write `//` in the URL as `/$()/`, because `//` starts an xcconfig comment):
+
+```xcconfig
+MR_OTA_TEAM = YOUR_TEAM_ID
+MR_OTA_BASE_URL = https:/$()/example.com/macRemote
+MR_OTA_SSH = user@example.com
+MR_OTA_REMOTE_DIR = /srv/www/macRemote
+```
+
 ### Notes
 
 The virtual display uses Apple's private `CGVirtualDisplay` API. It may stop working after an OS update, and the app cannot be distributed through the App Store. This is a personal project and has not received a security audit; use it only on a network you trust. macRemote requires Accessibility (or PostEvent) permission for input events and Screen Recording permission to capture a display.
@@ -105,6 +120,21 @@ MR_SECONDARY_HOST = secondary.local
 2. 一方を **Main**、もう一方を **Secondary** に設定します。
 3. 両方で **探索** を実行して相手を見つけるか、Main の一覧から相手を選びます。
 4. 両方に表示されるペアリング確認コードを照合して承認します。
+
+### iPhone と iPad
+
+iPhone・iPad 用アプリを Wi-Fi 経由の **Main** として使えます。Secondary の Mac で **iPhone・iPad から Wi-Fi で接続できるようにする** をオンにすると、その Mac は LAN の接続でも待ち受け、Bonjour（`_macremote._tcp`）で自分の存在を知らせます。同じネットワークでアプリを開いて Mac を選び、両方に表示されるペアリング確認コードを照合します。
+
+タッチ操作はトラックパッドと同じ考え方です。1本指でなぞるとカーソルが動き、タップでクリック、タップしてすぐなぞるとドラッグ、2本指でタップすると右クリック、2本指でなぞるとスクロール、ピンチで手元の表示を拡大・縮小します。キーボードボタンを押すと、入力欄と ⌘・⌥・⌃・esc・矢印などのキーが出ます。日本語を含め、入力した文字はそのまま Mac に入力されます。iPad につないだトラックパッド、マウス、キーボードでは Mac を直接操作できます。
+
+アプリは ad-hoc 署名で OTA 配布するため、署名に使うチームに登録した端末にだけインストールできます。`make ota` でビルドして配信し、`make ota-build` は `build/ota` にビルドするだけです。`Config/Local.xcconfig` に次を設定します（xcconfig では `//` 以降がコメントになるので、URL の `//` は `/$()/` と書きます）。
+
+```xcconfig
+MR_OTA_TEAM = YOUR_TEAM_ID
+MR_OTA_BASE_URL = https:/$()/example.com/macRemote
+MR_OTA_SSH = user@example.com
+MR_OTA_REMOTE_DIR = /srv/www/macRemote
+```
 
 ### 注意
 

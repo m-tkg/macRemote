@@ -60,7 +60,7 @@ public final class KeychainIdentityStore: IdentityStoreProtocol {
   public static let shared = KeychainIdentityStore()
 
   public func save(_ data: Data, service: String) throws {
-    try keychain(data, service: service, operation: .save)
+    _ = try keychain(data, service: service, operation: .save)
   }
 
   public func load(service: String) throws -> Data? {
@@ -68,7 +68,7 @@ public final class KeychainIdentityStore: IdentityStoreProtocol {
   }
 
   public func delete(service: String) throws {
-    try keychain(nil, service: service, operation: .delete)
+    _ = try keychain(nil, service: service, operation: .delete)
   }
 }
 

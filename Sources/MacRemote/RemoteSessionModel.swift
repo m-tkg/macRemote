@@ -1755,8 +1755,10 @@ final class RemoteSessionModel: ObservableObject {
       var listenerSignatures: [String: String] = [:]
       var nextInterfaceRefresh = 0.0
       var lastModeGeneration: UInt64 = 0
+      var advertisers: [String: BonjourAdvertiser] = [:]
       defer {
         listeners.values.forEach { $0.close() }
+        advertisers.values.forEach { $0.stop() }
         self.stateLock.withLock { _ in
           if self.activeRun == run { self.tcpListeners = [] }
         }
@@ -1775,8 +1777,21 @@ final class RemoteSessionModel: ObservableObject {
         if now >= nextInterfaceRefresh {
           nextInterfaceRefresh = now + 3
           do {
-            let interfaces = try self.interfacesForCurrentMode(
-              configuredName: mode.configuredName)
+            var interfaces: [LinkInterface] = []
+            var cableError: Error?
+            do {
+              interfaces = try self.interfacesForCurrentMode(configuredName: mode.configuredName)
+            } catch {
+              cableError = error
+            }
+            let mobileInterfaces = settings.mobileAccessEnabled && !mode.exploring
+              ? self.mobileAccessInterfaces() : []
+            let listeningNames = Set(interfaces.map(\.name))
+            interfaces += mobileInterfaces.map(\.interface)
+              .filter { !listeningNames.contains($0.name) }
+            self.updateBonjourAdvertisers(
+              &advertisers, for: mobileInterfaces, identity: identity)
+            if interfaces.isEmpty, let cableError { throw cableError }
             let desired = Dictionary(
               interfaces.map { ($0.name, Self.interfaceSignature($0)) },
               uniquingKeysWith: { first, _ in first })
@@ -1833,6 +1848,8 @@ final class RemoteSessionModel: ObservableObject {
             listeners.removeAll()
             listenerErrors.removeAll()
             listenerSignatures.removeAll()
+            advertisers.values.forEach { $0.stop() }
+            advertisers.removeAll()
             self.stateLock.withLock { _ in
               if self.activeRun == run { self.tcpListeners = [] }
             }
@@ -1890,6 +1907,45 @@ final class RemoteSessionModel: ObservableObject {
       }
     }
   }
+  /// LAN links where iPhone and iPad connect.
+  private func mobileAccessInterfaces() -> [(interface: LinkInterface, address: String)] {
+    NetworkInterfaceSelection.mobileAccessInterfaces(from: interfaceCandidateResolver())
+      .map { entry in
+        (LinkInterface(
+          name: entry.candidate.name, preferredIPv4Address: entry.address,
+          kind: NetworkInterfaceSelection.effectiveKind(for: entry.candidate)),
+         entry.address)
+      }
+  }
+
+  /// Advertises this Secondary over Bonjour on each LAN link and withdraws it from the rest.
+  private func updateBonjourAdvertisers(
+    _ advertisers: inout [String: BonjourAdvertiser],
+    for interfaces: [(interface: LinkInterface, address: String)],
+    identity: HandshakeIdentity
+  ) {
+    let names = Set(interfaces.map(\.interface.name))
+    for name in advertisers.keys where !names.contains(name) {
+      advertisers.removeValue(forKey: name)?.stop()
+    }
+    // Index 0 would advertise on every interface, including cable links.
+    for (interface, address) in interfaces where interface.index != 0 {
+      let advertiser = advertisers[interface.name] ?? BonjourAdvertiser()
+      advertisers[interface.name] = advertiser
+      let record = BonjourPeerRecord(
+        name: String(Self.deviceName.prefix(64)), key: identity.publicKey,
+        ready: hasScreenPermission, address: address)
+      do {
+        try advertiser.publish(
+          serviceName: String(Self.deviceName.prefix(63)), interfaceIndex: interface.index,
+          port: tcpPort, record: record)
+      } catch {
+        videoLogger.error(
+          "bonjour publish failed interface=\(interface.name, privacy: .public) error=\(error.localizedDescription, privacy: .public)")
+      }
+    }
+  }
+
   private func handleSecondary(
     socket: SocketTransport, identity: HandshakeIdentity, run: Int, settings: SessionSettings,
     claimID: UUID, interfaceName: String
@@ -2150,8 +2206,12 @@ final class RemoteSessionModel: ObservableObject {
           interfaces = try interfacesForCurrentMode(configuredName: mode.configuredName)
         } catch {
           interfaces = []
-          publishStatusUnlessConnected(
-            Self.interfaceErrorMessage(mode.configuredName, error: error), run: run)
+          // With no cable, a Secondary open to iPhone and iPad still listens on the LAN; the
+          // accept loop reports that instead.
+          if !settings.mobileAccessEnabled {
+            publishStatusUnlessConnected(
+              Self.interfaceErrorMessage(mode.configuredName, error: error), run: run)
+          }
         }
       }
       if !interfaces.isEmpty {

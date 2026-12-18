@@ -239,6 +239,19 @@ public enum NetworkInterfaceSelection {
     }?.name
   }
 
+  /// LAN links (Wi-Fi or wired, with a default route) where iPhone and iPad can reach Secondary.
+  public static func mobileAccessInterfaces(
+    from candidates: [NetworkInterfaceCandidate]
+  ) -> [(candidate: NetworkInterfaceCandidate, address: String)] {
+    candidates.compactMap { candidate in
+      guard candidate.isUp, !candidate.isLoopback, candidate.hasDefaultRoute,
+        candidate.name != "bridge0",
+        let address = candidate.ipv4Addresses.sorted().first(where: { !isLinkLocalIPv4($0) })
+      else { return nil }
+      return (candidate, address)
+    }.sorted { $0.candidate.name.localizedStandardCompare($1.candidate.name) == .orderedAscending }
+  }
+
   public static func isLinkLocalIPv4(_ address: String) -> Bool {
     let octets = address.split(separator: ".", omittingEmptySubsequences: false)
     guard octets.count == 4, let first = UInt8(octets[0]), let second = UInt8(octets[1]),

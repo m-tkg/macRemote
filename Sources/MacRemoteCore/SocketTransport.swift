@@ -145,7 +145,7 @@ public final class SocketTransport {
     var record = Data(count: length + 4)
     try record.withUnsafeMutableBytes { buffer in
       guard let baseAddress = buffer.baseAddress else { throw RemoteError.invalidRecord }
-      header.withUnsafeBytes { headerBytes in
+      _ = header.withUnsafeBytes { headerBytes in
         memcpy(baseAddress, headerBytes.baseAddress!, 4)
       }
       var received = 0

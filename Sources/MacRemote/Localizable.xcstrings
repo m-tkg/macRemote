@@ -2601,6 +2601,40 @@
           }
         }
       }
+    },
+    "iPhone・iPad から Wi-Fi で接続できるようにする": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Allow iPhone and iPad to connect over Wi-Fi"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone・iPad から Wi-Fi で接続できるようにする"
+          }
+        }
+      }
+    },
+    "同じネットワークの iPhone・iPad に、この Mac を接続先として表示します": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Shows this Mac as a connection target to iPhone and iPad on the same network"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "同じネットワークの iPhone・iPad に、この Mac を接続先として表示します"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

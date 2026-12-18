@@ -477,7 +477,7 @@ private struct MainWindow: View {
     }
     .onAppear {
       // The delegate outlives this view; keep only a weak reference to the session.
-      weak var session = model
+      weak let session = model
       appDelegate.sessionCloseHandlers = (
         shouldConfirm: {
           guard let session else { return false }
@@ -627,6 +627,12 @@ private struct SettingsPanel: View {
           LabeledContent("音声を転送", value: L10n.string("Main の設定に従う"))
         }
         if settings.role == .secondary {
+          VStack(alignment: .leading, spacing: 6) {
+            Toggle("iPhone・iPad から Wi-Fi で接続できるようにする", isOn: $settings.mobileAccessEnabled)
+              .disabled(model.connected || model.connecting)
+            Text("同じネットワークの iPhone・iPad に、この Mac を接続先として表示します")
+              .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+          }
           HStack {
             Text("画面収録")
             Spacer()
