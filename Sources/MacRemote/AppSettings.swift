@@ -22,6 +22,7 @@ struct SessionSettings: Equatable {
   var compression: TileCompression
   var maximumInFlight: Int
   var clipboardSharingEnabled: Bool
+  var audioSharingEnabled: Bool = true
   var hevcBitrateMbps: Int = 0
 }
 
@@ -52,6 +53,10 @@ final class AppSettings: ObservableObject {
     didSet { defaults.set(clipboardSharingEnabled, forKey: "clipboardSharingEnabled") }
   }
 
+  @Published var audioSharingEnabled: Bool {
+    didSet { defaults.set(audioSharingEnabled, forKey: "audioSharingEnabled") }
+  }
+
   @Published var showStatisticsOverlay: Bool {
     didSet { defaults.set(showStatisticsOverlay, forKey: "showStatisticsOverlay") }
   }
@@ -63,6 +68,7 @@ final class AppSettings: ObservableObject {
       compression: compression,
       maximumInFlight: min(3, max(1, maximumInFlight)),
       clipboardSharingEnabled: clipboardSharingEnabled,
+      audioSharingEnabled: audioSharingEnabled,
       hevcBitrateMbps: [0, 20, 50, 100].contains(hevcBitrateMbps) ? hevcBitrateMbps : 0)
   }
 
@@ -91,6 +97,9 @@ final class AppSettings: ObservableObject {
     })
     subscriptions.insert($clipboardSharingEnabled.dropFirst().sink { [weak model] enabled in
       model?.setClipboardSharingEnabled(enabled)
+    })
+    subscriptions.insert($audioSharingEnabled.dropFirst().sink { [weak model] enabled in
+      model?.setAudioSharingEnabled(enabled)
     })
     subscriptions.insert($showStatisticsOverlay.dropFirst().sink { [weak model] visible in
       model?.overlayVisible = visible
@@ -124,6 +133,7 @@ final class AppSettings: ObservableObject {
     let savedBitrate = defaults.object(forKey: "hevcBitrateMbps") as? Int ?? 0
     hevcBitrateMbps = [0, 20, 50, 100].contains(savedBitrate) ? savedBitrate : 0
     clipboardSharingEnabled = defaults.object(forKey: "clipboardSharingEnabled") as? Bool ?? true
+    audioSharingEnabled = defaults.object(forKey: "audioSharingEnabled") as? Bool ?? true
     showStatisticsOverlay = defaults.object(forKey: "showStatisticsOverlay") as? Bool ?? false
   }
 

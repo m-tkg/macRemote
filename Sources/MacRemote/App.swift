@@ -545,6 +545,11 @@ private struct SettingsPanel: View {
       }
       Section("共有と許可") {
         Toggle("クリップボードを共有", isOn: $settings.clipboardSharingEnabled)
+        if settings.role == .main {
+          Toggle("音声を転送", isOn: $settings.audioSharingEnabled)
+        } else {
+          LabeledContent("音声を転送", value: L10n.string("Main の設定に従う"))
+        }
         if settings.role == .secondary {
           HStack {
             Text("画面収録")

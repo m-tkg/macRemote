@@ -21,4 +21,4 @@ public enum RemoteError: Error, Equatable {
 }
 
 /// Current MRM wire protocol version.
-public let protocolVersion: UInt16 = 1
+public let protocolVersion: UInt16 = 2

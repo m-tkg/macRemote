@@ -1910,7 +1910,7 @@ final class CoreTests: MemoryStoreTestCase {
     }
   }
 
-  private func hello(_ value: UInt8 = 1, proto: UInt16 = 1) throws -> Hello {
+  private func hello(_ value: UInt8 = 1, proto: UInt16 = protocolVersion) throws -> Hello {
     try Hello(
       proto: proto, staticKey: Data(repeating: value, count: 32),
       ephemeralKey: Data(repeating: value + 1, count: 32),
@@ -2186,9 +2186,13 @@ final class CoreTests: MemoryStoreTestCase {
   }
 
   func testHelloEncodingAndVersionMismatch() throws {
+    XCTAssertEqual(protocolVersion, 2)
     let h = try hello()
     XCTAssertEqual(try Hello.decode(h.encoded()), h)
     XCTAssertNoThrow(try h.validateVersion())
+    XCTAssertThrowsError(try hello(proto: 1).validateVersion()) {
+      XCTAssertEqual($0 as? RemoteError, .versionMismatch)
+    }
     XCTAssertThrowsError(try hello(proto: 9).validateVersion())
     var padded = Data([0xff])
     padded.append(h.encoded())
@@ -2806,9 +2810,13 @@ final class CoreTests: MemoryStoreTestCase {
       .confirm, .approve, .reject, .peerState(true), .peerState(false), .ping(42), .pong(42),
       .bye("done"), .throughputEnd, .throughputBytes(1024),
       .videoStatistics(fpsMilli: 40_000, medianNanoseconds: 15_000_000, p95Nanoseconds: 27_000_000),
+      .setAudioEnabled(true), .setAudioEnabled(false),
     ] {
       XCTAssertEqual(try ControlMessage.decode(m.encoded), m)
     }
+    XCTAssertThrowsError(try ControlMessage.decode(Data([20])))
+    XCTAssertThrowsError(try ControlMessage.decode(Data([20, 2])))
+    XCTAssertThrowsError(try ControlMessage.decode(Data([20, 1, 0])))
     XCTAssertThrowsError(try ControlMessage.decode(Data([99])))
     let s = latencySummary([5, 1, 2, 3, 100])
     XCTAssertEqual(s.median, 3)
@@ -2823,5 +2831,186 @@ final class CoreTests: MemoryStoreTestCase {
     XCTAssertEqual(try IdentityStoreProvider.current.load(service: service), value)
     try IdentityStoreProvider.current.delete(service: service)
     XCTAssertNil(try IdentityStoreProvider.current.load(service: service))
+  }
+
+  func testAudioPacketRoundTripChunkingAndInvalidRejection() throws {
+    let samples: [Float] = [0.25, -0.25, 0.5, -0.5, 0.75, -0.75]
+    let pcm = samples.withUnsafeBytes { Data($0) }
+    let packet = try AudioPacket(sequence: 42, frameCount: 3, pcmData: pcm)
+    XCTAssertEqual(try AudioPacket.decode(packet.encoded), packet)
+
+    let padded = Data([0xff, 0xee]) + packet.encoded + Data([0xdd])
+    let slice = padded[padded.index(padded.startIndex, offsetBy: 2)..<padded.index(before: padded.endIndex)]
+    XCTAssertEqual(try AudioPacket.decode(slice), packet)
+
+    // RecordCipher round-trip on RecordChannel.audio
+    let key = Data(repeating: 0x3a, count: 32)
+    let tx = RecordCipher(sendKey: key, receiveKey: key)
+    let rx = RecordCipher(sendKey: key, receiveKey: key)
+    let sealed = try tx.seal(channel: .audio, payload: packet.encoded)
+    let (channel, opened) = try rx.open(sealed)
+    XCTAssertEqual(channel, .audio)
+    XCTAssertEqual(try AudioPacket.decode(opened), packet)
+
+    // Chunking large buffer into bounded packets
+    let totalFrames = 2_000
+    var bigSamples = [Float](repeating: 0, count: totalFrames * 2)
+    for i in 0..<totalFrames {
+      bigSamples[i * 2] = Float(i) * 0.0001
+      bigSamples[i * 2 + 1] = -Float(i) * 0.0001
+    }
+    let bigPCM = bigSamples.withUnsafeBytes { Data($0) }
+    let chunks = try AudioPacket.packets(startingSequence: 10, pcmData: bigPCM, maxFramesPerPacket: 960)
+    XCTAssertEqual(chunks.count, 3)
+    XCTAssertEqual(chunks.map(\.sequence), [10, 11, 12])
+    XCTAssertEqual(chunks.map(\.frameCount), [960, 960, 80])
+    XCTAssertEqual(chunks.reduce(into: Data()) { $0.append($1.pcmData) }, bigPCM)
+
+    // Rejections
+    XCTAssertThrowsError(try AudioPacket(sequence: 0, frameCount: 0, pcmData: Data())) {
+      XCTAssertEqual($0 as? RemoteError, .invalidRecord)
+    }
+    XCTAssertThrowsError(try AudioPacket(
+      sequence: 0,
+      frameCount: UInt32(AudioPacket.maximumFrameCount + 1),
+      pcmData: Data(repeating: 0, count: (AudioPacket.maximumFrameCount + 1) * AudioPacket.bytesPerFrame)
+    )) {
+      XCTAssertEqual($0 as? RemoteError, .invalidRecord)
+    }
+    XCTAssertThrowsError(try AudioPacket(sequence: 0, frameCount: 1, pcmData: Data([1, 2, 3, 4]))) {
+      XCTAssertEqual($0 as? RemoteError, .invalidRecord)
+    }
+    XCTAssertThrowsError(try AudioPacket.packets(startingSequence: 0, pcmData: Data())) {
+      XCTAssertEqual($0 as? RemoteError, .invalidRecord)
+    }
+    XCTAssertThrowsError(try AudioPacket.packets(startingSequence: 0, pcmData: Data(repeating: 0, count: 7))) {
+      XCTAssertEqual($0 as? RemoteError, .invalidRecord)
+    }
+    XCTAssertThrowsError(try AudioPacket.decode(Data())) {
+      XCTAssertEqual($0 as? RemoteError, .invalidRecord)
+    }
+    XCTAssertThrowsError(try AudioPacket.decode(Data(repeating: 0, count: AudioPacket.headerSize - 1))) {
+      XCTAssertEqual($0 as? RemoteError, .invalidRecord)
+    }
+    var wrongFormat = packet.encoded
+    wrongFormat[0] = 2
+    XCTAssertThrowsError(try AudioPacket.decode(wrongFormat)) {
+      XCTAssertEqual($0 as? RemoteError, .invalidRecord)
+    }
+    var zeroFrames = packet.encoded
+    zeroFrames[9] = 0; zeroFrames[10] = 0; zeroFrames[11] = 0; zeroFrames[12] = 0
+    XCTAssertThrowsError(try AudioPacket.decode(zeroFrames)) {
+      XCTAssertEqual($0 as? RemoteError, .invalidRecord)
+    }
+    XCTAssertThrowsError(try AudioPacket.decode(packet.encoded.dropLast())) {
+      XCTAssertEqual($0 as? RemoteError, .invalidRecord)
+    }
+    XCTAssertThrowsError(try AudioPacket.decode(packet.encoded + Data([0]))) {
+      XCTAssertEqual($0 as? RemoteError, .invalidRecord)
+    }
+  }
+
+  func testAudioJitterBufferRealTimeReadDeinterleaves() throws {
+    let buffer = AudioJitterBuffer(capacityFrames: 8, targetDelayFrames: 2)
+    let samples: [Float] = [0.1, -0.1, 0.2, -0.2, 0.3, -0.3]
+    let pcm = samples.withUnsafeBufferPointer { Data(buffer: $0) }
+    buffer.enqueue(try AudioPacket(sequence: 0, frameCount: 3, pcmData: pcm))
+    var left = [Float](repeating: 9, count: 4)
+    var right = [Float](repeating: 9, count: 4)
+    let read = left.withUnsafeMutableBufferPointer { l in
+      right.withUnsafeMutableBufferPointer { r in
+        buffer.tryReadDeinterleaved(frameCount: 4, left: l.baseAddress!, right: r.baseAddress!)
+      }
+    }
+    XCTAssertEqual(read, 3)
+    XCTAssertEqual(left, [0.1, 0.2, 0.3, 0])
+    XCTAssertEqual(right, [-0.1, -0.2, -0.3, 0])
+    XCTAssertEqual(buffer.stats.underrunCount, 1)
+  }
+
+  func testAudioJitterBufferPrimingOverflowUnderrunAndReset() throws {
+    func makePacket(sequence: UInt64, frames: [Float]) throws -> AudioPacket {
+      let pcm = frames.withUnsafeBytes { Data($0) }
+      return try AudioPacket(sequence: sequence, frameCount: UInt32(frames.count / 2), pcmData: pcm)
+    }
+
+    // 1. Priming holds output at silence until targetDelayFrames is reached
+    let buffer = AudioJitterBuffer(capacityFrames: 8, targetDelayFrames: 4)
+    XCTAssertTrue(buffer.stats.isPriming)
+    buffer.enqueue(try makePacket(sequence: 1, frames: [0.1, -0.1, 0.2, -0.2])) // 2 frames
+    XCTAssertEqual(buffer.stats.bufferedFrames, 2)
+    XCTAssertTrue(buffer.stats.isPriming)
+    XCTAssertEqual(buffer.readInterleaved(frameCount: 2), [0, 0, 0, 0])
+    XCTAssertEqual(buffer.stats.bufferedFrames, 2)
+    XCTAssertEqual(buffer.stats.underrunCount, 0)
+
+    // Duplicate/stale sequence is ignored
+    buffer.enqueue(try makePacket(sequence: 1, frames: [0.9, -0.9, 0.9, -0.9]))
+    XCTAssertEqual(buffer.stats.bufferedFrames, 2)
+
+    // Reaching targetDelayFrames exits priming
+    buffer.enqueue(try makePacket(sequence: 2, frames: [0.3, -0.3, 0.4, -0.4])) // total 4 frames
+    XCTAssertFalse(buffer.stats.isPriming)
+    XCTAssertEqual(buffer.readInterleaved(frameCount: 3), [0.1, -0.1, 0.2, -0.2, 0.3, -0.3])
+    XCTAssertEqual(buffer.stats.bufferedFrames, 1)
+
+    // 2. Underrun fills shortfall with silence and re-primes
+    XCTAssertEqual(buffer.readInterleaved(frameCount: 3), [0.4, -0.4, 0, 0, 0, 0])
+    XCTAssertEqual(buffer.stats.bufferedFrames, 0)
+    XCTAssertEqual(buffer.stats.underrunCount, 1)
+    XCTAssertTrue(buffer.stats.isPriming)
+
+    // 3. Overflow discards oldest frames
+    let overflowBuffer = AudioJitterBuffer(capacityFrames: 4, targetDelayFrames: 2)
+    overflowBuffer.enqueue(try makePacket(sequence: 1, frames: [1, 1, 2, 2, 3, 3])) // 3 frames
+    overflowBuffer.enqueue(try makePacket(sequence: 2, frames: [4, 4, 5, 5, 6, 6])) // +3 = 6 -> drop oldest 2
+    XCTAssertEqual(overflowBuffer.stats.bufferedFrames, 4)
+    XCTAssertEqual(overflowBuffer.stats.droppedFrames, 2)
+    var left = [Float](repeating: -1, count: 4)
+    var right = [Float](repeating: -1, count: 4)
+    let readFrames = left.withUnsafeMutableBufferPointer { lPtr in
+      right.withUnsafeMutableBufferPointer { rPtr in
+        overflowBuffer.readDeinterleaved(frameCount: 4, left: lPtr.baseAddress!, right: rPtr.baseAddress!)
+      }
+    }
+    XCTAssertEqual(readFrames, 4)
+    XCTAssertEqual(left, [3, 4, 5, 6])
+    XCTAssertEqual(right, [3, 4, 5, 6])
+
+    // 4. Packet larger than capacity retains newest capacityFrames and sanitizes non-finite samples
+    overflowBuffer.enqueue(try makePacket(sequence: 3, frames: [10, 10, 11, 11, .nan, .infinity, 13, 13, 14, 14]))
+    XCTAssertEqual(overflowBuffer.stats.bufferedFrames, 4)
+    XCTAssertEqual(overflowBuffer.stats.droppedFrames, 3)
+    XCTAssertEqual(overflowBuffer.readInterleaved(frameCount: 4), [11, 11, 0, 0, 13, 13, 14, 14])
+
+    // 5. Reset clears buffer and resets sequence/priming
+    overflowBuffer.enqueue(try makePacket(sequence: 4, frames: [1, 2, 3, 4]))
+    overflowBuffer.reset()
+    XCTAssertEqual(overflowBuffer.stats.bufferedFrames, 0)
+    XCTAssertTrue(overflowBuffer.stats.isPriming)
+    overflowBuffer.enqueue(try makePacket(sequence: 0, frames: [7, 8, 9, 10]))
+    XCTAssertEqual(overflowBuffer.readInterleaved(frameCount: 2), [7, 8, 9, 10])
+  }
+
+  func testDisplayNegotiationCarriesAudioEnabledSetting() throws {
+    var descriptors = [Int32](repeating: -1, count: 2)
+    XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &descriptors), 0)
+    let key = Data(repeating: 0x77, count: 32)
+    let mainSocket = SocketTransport(fd: descriptors[0], interface: LinkInterface())
+    let secondarySocket = SocketTransport(fd: descriptors[1], interface: LinkInterface())
+    defer { mainSocket.close(); secondarySocket.close() }
+    let main = RecordConnection(
+      socket: mainSocket, cipher: RecordCipher(sendKey: key, receiveKey: key))
+    let secondary = RecordConnection(
+      socket: secondarySocket, cipher: RecordCipher(sendKey: key, receiveKey: key))
+
+    let decision = DisplaySelectionDecision(
+      selection: .physical(displayID: 1), releaseAllKeys: false, shouldSend: true)
+    let videoSettings = try InitialVideoSettings(compression: .lz4, bitRateMbps: 0, maximumInFlight: 2)
+    try DisplayNegotiation.send(decision, over: main, videoSettings: videoSettings, audioEnabled: false)
+    let setup = try DisplayNegotiation.receiveSetup(over: secondary)
+    XCTAssertEqual(setup.selection, .physical(displayID: 1))
+    XCTAssertEqual(setup.videoSettings, videoSettings)
+    XCTAssertFalse(setup.audioEnabled)
   }
 }

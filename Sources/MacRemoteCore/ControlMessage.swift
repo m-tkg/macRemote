@@ -56,6 +56,7 @@ public enum ControlMessage: Equatable {
   case inputSequence(UInt64)
   case setCompression(TileCompression, bitRateMbps: UInt32, maximumInFlight: UInt8)
   case requestKeyframe
+  case setAudioEnabled(Bool)
 
   public static func notice(_ key: String, arguments: [String] = []) -> ControlMessage {
     .notice(NoticePayload(key: key, arguments: arguments))
@@ -146,6 +147,8 @@ public enum ControlMessage: Equatable {
       data.append(maximumInFlight)
     case .requestKeyframe:
       data = Data([19])
+    case .setAudioEnabled(let enabled):
+      data = Data([20, enabled ? 1 : 0])
     }
     return data
   }
@@ -223,6 +226,8 @@ public enum ControlMessage: Equatable {
                              maximumInFlight: maximumInFlight)
     case 19 where bytes.count == 1:
       return .requestKeyframe
+    case 20 where bytes.count == 2 && bytes[1] <= 1:
+      return .setAudioEnabled(bytes[1] == 1)
     default:
       throw RemoteError.invalidRecord
     }

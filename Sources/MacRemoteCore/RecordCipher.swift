@@ -15,6 +15,9 @@ public enum RecordChannel: UInt8 {
 
   /// Clipboard payloads reserved for a later project stage.
   case clipboard = 3
+
+  /// Uncompressed PCM audio payloads.
+  case audio = 4
 }
 
 /// Encrypts and authenticates framed AES-GCM records with directional counters.

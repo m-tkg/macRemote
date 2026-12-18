@@ -112,15 +112,17 @@ private final class SecondaryCaptureState {
   private var compression: TileCompression = .none
   private var bitRateMbps = 50
   private var maximumInFlight = 3
+  private var audioEnabled = true
 
   init(selection: DisplaySelection, sender: ScreenCaptureSender, compression: TileCompression,
-       bitRateMbps: Int, maximumInFlight: Int) {
+       bitRateMbps: Int, maximumInFlight: Int, audioEnabled: Bool = true) {
     selectionState = DisplaySelectionState(selection: selection)
     appliedSelection = selection
     self.sender = sender
     self.compression = compression
     self.bitRateMbps = bitRateMbps
     self.maximumInFlight = maximumInFlight
+    self.audioEnabled = audioEnabled
   }
 
   func request(_ selection: DisplaySelection, list: DisplayList) -> UInt64 {
@@ -179,9 +181,22 @@ private final class SecondaryCaptureState {
     lock.lock(); defer { lock.unlock() }; return maximumInFlight
   }
 
+  /// Records the latest audio request and applies it to the current sender. Holding the lock
+  /// across both keeps a sender swap from installing a sender with an older value.
+  func setAudioEnabled(_ value: Bool) {
+    lock.lock(); defer { lock.unlock() }
+    audioEnabled = value
+    sender.setAudioEnabled(value)
+  }
+
+  func audioEnabledSnapshot() -> Bool {
+    lock.lock(); defer { lock.unlock() }; return audioEnabled
+  }
+
   func replaceSender(_ sender: ScreenCaptureSender) {
     lock.lock()
     self.sender = sender
+    sender.setAudioEnabled(audioEnabled)
     lock.unlock()
   }
 
@@ -415,6 +430,12 @@ final class RemoteSessionModel: ObservableObject {
   private var pendingSecondaryInputSequences: [(sequence: UInt64, replayedAt: UInt64)] = []
   let surfacePresenter = RemoteSurfacePresenter()
   private let inputReplayer = InputReplayer()
+  private let audioPlayer = AudioPlayer()
+  private let audioMuteController: SystemAudioMuteController
+  /// Serializes every Secondary mute decision, so a late one never undoes a newer one.
+  private let audioMuteQueue = DispatchQueue(label: "com.mtkg.macRemote.audio-mute-decision")
+  private var audioSharingSnapshot = true
+  private var secondaryAudioEnabledSnapshot = true
 
   init(
     identityService: String = "com.mtkg.macRemote.identity",
@@ -433,7 +454,8 @@ final class RemoteSessionModel: ObservableObject {
     explorationClock: @escaping () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
     identityStore: IdentityStoreProtocol = IdentityStoreProvider.current,
     allowsTestSessions: Bool = false,
-    clipboardPasteboard: ClipboardPasteboard? = nil
+    clipboardPasteboard: ClipboardPasteboard? = nil,
+    audioMuteController: SystemAudioMuteController? = nil
   ) {
     self.identityService = identityService
     self.peerService = peerService
@@ -461,6 +483,14 @@ final class RemoteSessionModel: ObservableObject {
       clipboardPasteboard
       ?? (IdentityStoreProvider.isTestHost
         ? MemoryClipboardPasteboard() : SystemClipboardPasteboard())
+    self.audioMuteController =
+      audioMuteController
+      ?? (IdentityStoreProvider.isTestHost
+        ? SystemAudioMuteController(backend: NoopAudioDeviceBackend())
+        : SystemAudioMuteController())
+    if !IdentityStoreProvider.isTestHost {
+      self.audioMuteController.restorePendingOnLaunch()
+    }
   }
 
   deinit {
@@ -695,7 +725,10 @@ final class RemoteSessionModel: ObservableObject {
     self.settings = settings
     stateLock.lock()
     configuredInterfaceName = settings.interfaceName
+    audioSharingSnapshot = settings.audioSharingEnabled
+    secondaryAudioEnabledSnapshot = settings.audioSharingEnabled
     stateLock.unlock()
+    audioPlayer.setEnabled(settings.audioSharingEnabled)
     refreshInterfaceOptions()
     if IdentityStoreProvider.isTestHost && !allowsTestSessions {
       status = L10n.string("テストホストでは停止中")
@@ -838,6 +871,8 @@ final class RemoteSessionModel: ObservableObject {
     discoveryListeners.forEach { $0.close() }
     for socket in sockets { socket.close() }
     sender?.stop()
+    audioPlayer.stop()
+    endSecondaryAudioMuting()
     cancelCaptureWait?()
     display?.destroy()
     cancelApproval()
@@ -1003,6 +1038,26 @@ final class RemoteSessionModel: ObservableObject {
     guard settings.clipboardSharingEnabled != enabled else { return }
     settings.clipboardSharingEnabled = enabled
     clipboardSyncState.refreshBaseline(changeCount: clipboardPasteboard.changeCount)
+  }
+
+  func setAudioSharingEnabled(_ enabled: Bool) {
+    guard Thread.isMainThread else {
+      DispatchQueue.main.async { [weak self] in self?.setAudioSharingEnabled(enabled) }
+      return
+    }
+    guard settings.audioSharingEnabled != enabled else { return }
+    settings.audioSharingEnabled = enabled
+    stateLock.lock()
+    audioSharingSnapshot = enabled
+    stateLock.unlock()
+    audioPlayer.setEnabled(enabled)
+    guard settings.role == .main, connected else { return }
+    let (connection, run) = currentConnection()
+    guard let connection else { return }
+    sendQueue.async { [weak self] in
+      guard let self, self.isRunActive(run) else { return }
+      try? connection.send(.control, ControlMessage.setAudioEnabled(enabled).encoded)
+    }
   }
 
   func releaseAllInput() {
@@ -1897,6 +1952,7 @@ final class RemoteSessionModel: ObservableObject {
       stopClipboardPolling()
       inputReplayer.suspend(timestamp: DispatchTime.now().uptimeNanoseconds)
       sender?.stop()
+      endSecondaryAudioMuting()
       socket.close()
       if !isInstalledSocket(socket) { untrackSocket(socket) }
       let currentlySelectedVirtual = activeCaptureState?.snapshot().0 == .virtual
@@ -1952,6 +2008,10 @@ final class RemoteSessionModel: ObservableObject {
       sessionSettings.compression = setup.videoSettings.compression
       sessionSettings.hevcBitrateMbps = Int(setup.videoSettings.bitRateMbps)
       sessionSettings.maximumInFlight = Int(setup.videoSettings.maximumInFlight)
+      sessionSettings.audioSharingEnabled = setup.audioEnabled
+      stateLock.lock()
+      secondaryAudioEnabledSnapshot = setup.audioEnabled
+      stateLock.unlock()
       let requestedSelection = setup.selection
       selectionAccepted = true
       var selection = DisplaySelectionResolver.valid(requestedSelection, in: initialList)
@@ -2048,7 +2108,8 @@ final class RemoteSessionModel: ObservableObject {
       }
       let captureState = SecondaryCaptureState(selection: selection, sender: createdSender,
         compression: sessionSettings.compression, bitRateMbps: sessionSettings.hevcBitrateMbps,
-        maximumInFlight: sessionSettings.maximumInFlight)
+        maximumInFlight: sessionSettings.maximumInFlight,
+        audioEnabled: sessionSettings.audioSharingEnabled)
       activeCaptureState = captureState
       preserveVirtualDisplay = receiveSecondary(
         connection: result.0, socket: socket, captureState: captureState, request: request,
@@ -2062,7 +2123,7 @@ final class RemoteSessionModel: ObservableObject {
   private func makeSecondarySender(
     connection: RecordConnection, socket: SocketTransport, settings: SessionSettings, run: Int,
     requestedDisplay: SCDisplay?, requestedDisplayScale: UInt32?, requestedPixelSize: CGSize?,
-    initialFrameNumber: UInt32 = 0
+    initialFrameNumber: UInt32 = 0, initialAudioSequence: UInt64 = 0
   ) -> ScreenCaptureSender {
     ScreenCaptureSender(
       connection: connection,
@@ -2074,6 +2135,11 @@ final class RemoteSessionModel: ObservableObject {
         ? nil : CGFloat(requestedDisplayScale ?? 1),
       requestedPixelSize: requestedPixelSize,
       initialFrameNumber: initialFrameNumber,
+      audioEnabled: settings.audioSharingEnabled,
+      initialAudioSequence: initialAudioSequence,
+      onAudioStateChange: { [weak self] sender in
+        self?.reevaluateSecondaryAudioMute(for: sender)
+      },
       onBeforeVideoFrame: { [weak self] captureTime in
         guard let self else { return }
         self.pendingInputSequenceLock.lock()
@@ -2231,10 +2297,12 @@ final class RemoteSessionModel: ObservableObject {
               throw RemoteError.invalidRecord
             }
             let revision = captureState.request(currentSelection, list: list)
-            var updatedSettings = settings
-            updatedSettings.compression = compression
-            updatedSettings.hevcBitrateMbps = captureState.bitRateSnapshot()
-            updatedSettings.maximumInFlight = captureState.maximumInFlightSnapshot()
+            var draftSettings = settings
+            draftSettings.compression = compression
+            draftSettings.hevcBitrateMbps = captureState.bitRateSnapshot()
+            draftSettings.maximumInFlight = captureState.maximumInFlightSnapshot()
+            draftSettings.audioSharingEnabled = captureState.audioEnabledSnapshot()
+            let updatedSettings = draftSettings
             if captureState.hasPendingSelection() {
               displayQueue.asyncAfter(deadline: .now() + .milliseconds(100)) { [weak self] in
                 guard let self, captureState.accepts(revision), self.isRunActive(run) else { return }
@@ -2253,15 +2321,24 @@ final class RemoteSessionModel: ObservableObject {
             }
           case .requestKeyframe:
             captureState.senderSnapshot().requestKeyframe()
+          case .setAudioEnabled(let enabled):
+            guard settings.role == .secondary else { throw RemoteError.invalidRecord }
+            stateLock.lock()
+            secondaryAudioEnabledSnapshot = enabled
+            stateLock.unlock()
+            // The sender reports back once capture matches, and only then is output muted.
+            captureState.setAudioEnabled(enabled)
         case .bye:
           throw PeerRequestedDisconnect()
         case .selectDisplay(let requested):
           let latestList = (try? currentDisplayList()) ?? initialList
           let revision = captureState.request(requested, list: latestList)
-          var updatedSettings = settings
-          updatedSettings.compression = captureState.compressionSnapshot()
-          updatedSettings.hevcBitrateMbps = captureState.bitRateSnapshot()
-          updatedSettings.maximumInFlight = captureState.maximumInFlightSnapshot()
+          var draftSettings = settings
+          draftSettings.compression = captureState.compressionSnapshot()
+          draftSettings.hevcBitrateMbps = captureState.bitRateSnapshot()
+          draftSettings.maximumInFlight = captureState.maximumInFlightSnapshot()
+          draftSettings.audioSharingEnabled = captureState.audioEnabledSnapshot()
+          let updatedSettings = draftSettings
           displayQueue.asyncAfter(deadline: .now() + .milliseconds(100)) { [weak self] in
             guard let self, captureState.accepts(revision), self.isRunActive(run) else { return }
             self.reconfigureSecondary(
@@ -2280,6 +2357,7 @@ final class RemoteSessionModel: ObservableObject {
       let unexpected = !Self.isPeerRequestedDisconnect(error)
       socket.close()
       captureState.senderSnapshot().stop()
+      endSecondaryAudioMuting()
       publishDisconnected(error: error, run: run, socket: socket)
       return unexpected
     }
@@ -2296,6 +2374,7 @@ final class RemoteSessionModel: ObservableObject {
     let previousSender = captureState.senderSnapshot()
     previousSender.stopAndWait()
     let nextFrameNumber = previousSender.nextFrameNumber
+    let nextAudioSequence = previousSender.nextAudioSequenceNumber
     if let oldDisplay = takeVirtualDisplay(run: run) { oldDisplay.destroy() }
     guard captureState.accepts(revision), isRunActive(run), isInstalledSocket(socket) else { return }
 
@@ -2355,7 +2434,8 @@ final class RemoteSessionModel: ObservableObject {
       connection: connection, socket: socket, settings: settings, run: run,
       requestedDisplay: display,
       requestedDisplayScale: pixelSize == nil ? nil : UInt32(request.scale),
-      requestedPixelSize: pixelSize, initialFrameNumber: nextFrameNumber)
+      requestedPixelSize: pixelSize, initialFrameNumber: nextFrameNumber,
+      initialAudioSequence: nextAudioSequence)
     captureState.replaceSender(sender)
     guard installConnection(
       connection, socket: socket, sender: sender, run: run, requireInstalledSocket: true)
@@ -2379,12 +2459,14 @@ final class RemoteSessionModel: ObservableObject {
     let pixelSize = previous.capturePixelSize
     previous.stopAndWait()
     let nextFrame = previous.nextFrameNumber
+    let nextAudioSequence = previous.nextAudioSequenceNumber
     guard captureState.accepts(revision), isRunActive(run), isInstalledSocket(socket) else { return }
     let sender = makeSecondarySender(
       connection: connection, socket: socket, settings: settings, run: run,
       requestedDisplay: display,
       requestedDisplayScale: pixelSize == nil ? nil : UInt32(request.scale),
-      requestedPixelSize: pixelSize, initialFrameNumber: nextFrame)
+      requestedPixelSize: pixelSize, initialFrameNumber: nextFrame,
+      initialAudioSequence: nextAudioSequence)
     captureState.replaceSender(sender)
     guard installConnection(connection, socket: socket, sender: sender, run: run,
                             requireInstalledSocket: true)
@@ -2461,6 +2543,7 @@ final class RemoteSessionModel: ObservableObject {
       stopClipboardPolling()
       displayPool?.abortFrame()
       hevcDecoder?.invalidate()
+      audioPlayer.stop()
     }
     var lastRecord = "none"
     do {
@@ -2562,13 +2645,16 @@ final class RemoteSessionModel: ObservableObject {
                 self?.displayTransitioning = true
               }
               var videoSettings = InitialVideoSettings.fallback
+              var audioEnabled = true
               DispatchQueue.main.sync { [weak self] in
                 guard let self, self.isRunActive(run) else { return }
                 videoSettings = self.currentVideoSettings()
+                audioEnabled = self.settings.audioSharingEnabled
               }
               try sendQueue.sync {
                 try DisplayNegotiation.send(decision, over: connection,
-                                            videoSettings: videoSettings)
+                                            videoSettings: videoSettings,
+                                            audioEnabled: isInitialDisplayList ? audioEnabled : nil)
               }
             }
             startClipboardPolling(connection: connection, run: run)
@@ -2660,6 +2746,11 @@ final class RemoteSessionModel: ObservableObject {
               surface, frame: fragment.frame, decodedAt: decodedAt,
               connection: connection, socket: socket, run: run)
           }
+        case .audio:
+          let packet = try AudioPacket.decode(payload)
+          if isAudioSharingEnabledSnapshot {
+            audioPlayer.enqueue(packet)
+          }
         default:
           throw RemoteError.invalidRecord
         }
@@ -2681,12 +2772,43 @@ final class RemoteSessionModel: ObservableObject {
   }
 
   private static func describeRecord(_ channel: RecordChannel, _ payload: Data) -> String {
-    if channel == .clipboard || channel == .input {
+    if channel == .clipboard || channel == .input || channel == .audio {
       let kind = payload.first.map { String($0) } ?? "none"
       return "\(channel) len=\(payload.count) type=\(kind)"
     }
     let head = payload.prefix(24).map { String(format: "%02x", $0) }.joined()
     return "\(channel) len=\(payload.count) head=\(head)"
+  }
+
+  /// Mutes Secondary's output while the current sender captures audio that Main asked for, and
+  /// unmutes it otherwise. Reports from senders that are no longer current are ignored, so a
+  /// display change keeps the output muted while the new sender starts.
+  private func reevaluateSecondaryAudioMute(for sender: ScreenCaptureSender) {
+    audioMuteQueue.async { [weak self, weak sender] in
+      guard let self, let sender else { return }
+      self.stateLock.lock()
+      let isCurrent = self.captureSender === sender
+      let wanted = self.secondaryAudioEnabledSnapshot
+      self.stateLock.unlock()
+      guard isCurrent else { return }
+      if wanted && sender.isAudioCaptureActive {
+        self.audioMuteController.beginMuting()
+      } else {
+        self.audioMuteController.endMuting()
+      }
+    }
+  }
+
+  /// Restores Secondary's output at the end of a session. Call after stopping the sender, so a
+  /// decision still queued for it sees capture inactive and cannot mute again.
+  private func endSecondaryAudioMuting() {
+    audioMuteQueue.sync { audioMuteController.endMuting() }
+  }
+
+  private var isAudioSharingEnabledSnapshot: Bool {
+    stateLock.lock()
+    defer { stateLock.unlock() }
+    return audioSharingSnapshot
   }
 
   private func makeHeartbeatTimer(
@@ -3311,6 +3433,8 @@ final class RemoteSessionModel: ObservableObject {
       self.stateLock.unlock()
       self.stopClipboardPolling()
       sender?.stop()
+      self.audioPlayer.stop()
+      self.endSecondaryAudioMuting()
       self.inputReplayer.suspend(timestamp: DispatchTime.now().uptimeNanoseconds)
       self.resetInputQueue()
       display?.destroy()

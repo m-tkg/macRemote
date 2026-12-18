@@ -2,7 +2,7 @@
 
 ## English
 
-macRemote shares and controls the display of two Macs connected over Thunderbolt Bridge, USB, or a local network. One Mac runs as **Main** and displays the screen of the other Mac, which runs as **Secondary**.
+macRemote shares and controls the display of two Macs connected over Thunderbolt Bridge, USB, or a local network. One Mac runs as **Main** and displays the screen of the other Mac, which runs as **Secondary**. Audio from the Secondary Mac can also be played on the Main Mac (mutes the Secondary Mac's output while streaming).
 
 ### Install and update
 
@@ -59,7 +59,7 @@ MIT. See [LICENSE](LICENSE).
 
 ## 日本語
 
-macRemote は、Thunderbolt Bridge、USB、または LAN で接続した2台の Mac の画面を共有し、操作するアプリです。一方を **Main**、画面を共有する側を **Secondary** として使います。
+macRemote は、Thunderbolt Bridge、USB、または LAN で接続した2台の Mac の画面を共有し、操作するアプリです。一方を **Main**、画面を共有する側を **Secondary** として使います。Secondary の音声を Main で再生することもできます（送信中は Secondary の出力を自動でミュートします）。
 
 ### インストールとアップデート
 

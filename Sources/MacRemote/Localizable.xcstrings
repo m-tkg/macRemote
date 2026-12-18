@@ -273,6 +273,23 @@
         }
       }
     },
+    "Main の設定に従う": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Follows Main settings"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Main の設定に従う"
+          }
+        }
+      }
+    },
     "Secondary": {
       "extractionState": "manual",
       "localizations": {
@@ -2513,6 +2530,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "開始コード %d"
+          }
+        }
+      }
+    },
+    "音声を転送": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Forward Audio"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "音声を転送"
           }
         }
       }

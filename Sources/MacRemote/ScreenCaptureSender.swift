@@ -1,5 +1,7 @@
+import CoreAudio
 import CoreFoundation
 import CoreGraphics
+import CoreMedia
 import CoreVideo
 import Foundation
 import MacRemoteCore
@@ -65,10 +67,18 @@ final class ScreenCaptureSender: NSObject, SCStreamOutput, SCStreamDelegate {
   private let sampleQueue = DispatchQueue(label: "com.mtkg.macRemote.capture.samples")
   private let processingQueue = DispatchQueue(label: "com.mtkg.macRemote.capture.encode")
   private let sendQueue = DispatchQueue(label: "com.mtkg.macRemote.capture.send")
+  private let audioSampleQueue = DispatchQueue(label: "com.mtkg.macRemote.capture.audio")
+  private let audioSendQueue = DispatchQueue(label: "com.mtkg.macRemote.capture.audio-send")
   private let lock = NSLock()
   private let logger = Logger(subsystem: "com.mtkg.macRemote", category: "video")
+  private let audioLogger = Logger(subsystem: "com.mtkg.macRemote", category: "audio")
+  private static let maxPendingAudioSends = 8
 
   private var stream: SCStream?
+  private var streamConfigurationTemplate: (
+    width: Int, height: Int, pixelFormat: OSType, colorSpaceName: CFString,
+    minimumFrameInterval: CMTime, queueDepth: Int
+  )?
   private var encoder: TileEncoder?
   private var hevcEncoder: HEVCEncoder?
   private var forceNextKeyframe = true
@@ -78,6 +88,13 @@ final class ScreenCaptureSender: NSObject, SCStreamOutput, SCStreamDelegate {
   private var workerScheduled = false
   private var stopped = false
   private var nextFrame: UInt32 = 0
+  private var audioEnabled: Bool
+  /// Whether the running stream captures audio; nil until `startCapture` succeeds.
+  private var appliedCapturesAudio: Bool?
+  private var audioUpdateInFlight = false
+  private let onAudioStateChange: (ScreenCaptureSender) -> Void
+  private var nextAudioSequence: UInt64
+  private var pendingAudioSends = 0
   private var flow: FrameFlowController<UInt32>
   private var frameMetrics: [UInt32: FrameMetrics] = [:]
   private var statusCounts: [String: Int] = [:]
@@ -106,6 +123,9 @@ final class ScreenCaptureSender: NSObject, SCStreamOutput, SCStreamDelegate {
     requestedDisplayScale: CGFloat? = nil,
     requestedPixelSize: CGSize? = nil,
     initialFrameNumber: UInt32 = 0,
+    audioEnabled: Bool = true,
+    initialAudioSequence: UInt64 = 0,
+    onAudioStateChange: @escaping (ScreenCaptureSender) -> Void = { _ in },
     onBeforeVideoFrame: @escaping (UInt64) -> Void = { _ in },
     onStatistics: @escaping (StatisticsSummary, Double) -> Void,
     onFailure: @escaping (Error) -> Void
@@ -121,6 +141,9 @@ final class ScreenCaptureSender: NSObject, SCStreamOutput, SCStreamDelegate {
     self.requestedDisplayScale = requestedDisplayScale
     self.requestedPixelSize = requestedPixelSize
     nextFrame = initialFrameNumber
+    self.audioEnabled = audioEnabled
+    self.nextAudioSequence = initialAudioSequence
+    self.onAudioStateChange = onAudioStateChange
     flow = FrameFlowController(maximumInFlight: maximumInFlight)
     super.init()
   }
@@ -176,6 +199,16 @@ final class ScreenCaptureSender: NSObject, SCStreamOutput, SCStreamDelegate {
           refreshHz: refresh, legacy: legacyCadence)
         configuration.minimumFrameInterval = CMTime(value: 1, timescale: timescale)
         configuration.queueDepth = 5
+        let initialAudioEnabled = isAudioEnabledSnapshot
+        configuration.capturesAudio = initialAudioEnabled
+        configuration.excludesCurrentProcessAudio = true
+        configuration.sampleRate = Int(AudioPacket.sampleRate)
+        configuration.channelCount = AudioPacket.channelCount
+        setStreamConfigurationTemplate(
+          width: pixelWidth, height: pixelHeight, pixelFormat: configuration.pixelFormat,
+          colorSpaceName: CGColorSpace.displayP3,
+          minimumFrameInterval: configuration.minimumFrameInterval,
+          queueDepth: configuration.queueDepth)
         let streamStart = try StreamStart(
           width: UInt32(pixelWidth), height: UInt32(pixelHeight), compression: compression)
         try sendQueue.sync {
@@ -187,10 +220,15 @@ final class ScreenCaptureSender: NSObject, SCStreamOutput, SCStreamDelegate {
 
         let stream = SCStream(filter: filter, configuration: configuration, delegate: self)
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: sampleQueue)
+        try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioSampleQueue)
         guard installStreamIfRunning(stream) else { return }
         self.startDiagnostics()
         try await stream.startCapture()
-        if isStoppedSnapshot { try? await stream.stopCapture() }
+        if isStoppedSnapshot {
+          try? await stream.stopCapture()
+        } else {
+          await applyAudioConfiguration(stream, started: initialAudioEnabled)
+        }
       } catch {
         if !isStoppedSnapshot { self.onFailure(error) }
       }
@@ -208,10 +246,84 @@ final class ScreenCaptureSender: NSObject, SCStreamOutput, SCStreamDelegate {
     waiter.wait()
     processingQueue.sync {}
     sendQueue.sync {}
+    audioSampleQueue.sync {}
+    audioSendQueue.sync {}
   }
 
   var nextFrameNumber: UInt32 {
     processingQueue.sync { nextFrame }
+  }
+
+  var nextAudioSequenceNumber: UInt64 {
+    audioSampleQueue.sync {
+      lock.lock()
+      defer { lock.unlock() }
+      return nextAudioSequence
+    }
+  }
+
+  /// True while the running stream captures audio and audio is wanted. Secondary mutes its own
+  /// output only while this holds, so a failed capture never silences it.
+  var isAudioCaptureActive: Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return !stopped && audioEnabled && appliedCapturesAudio == true
+  }
+
+  /// Requests audio capture on or off. Changes are applied one at a time, always to the latest
+  /// request, and `onAudioStateChange` fires once the stream matches it (or has failed to).
+  func setAudioEnabled(_ enabled: Bool) {
+    lock.lock()
+    audioEnabled = enabled
+    let activeStream = stopped ? nil : stream
+    let startUpdate =
+      activeStream != nil && appliedCapturesAudio != nil && !audioUpdateInFlight
+    if startUpdate { audioUpdateInFlight = true }
+    lock.unlock()
+    // Turning audio off takes effect at once, because sends check `audioEnabled`.
+    if !enabled { onAudioStateChange(self) }
+    guard startUpdate, let activeStream else { return }
+    Task { [weak self] in await self?.reconcileAudioConfiguration(activeStream) }
+  }
+
+  private func applyAudioConfiguration(_ stream: SCStream, started capturesAudio: Bool) async {
+    lock.lock()
+    appliedCapturesAudio = capturesAudio
+    let startUpdate = !audioUpdateInFlight
+    if startUpdate { audioUpdateInFlight = true }
+    lock.unlock()
+    if startUpdate { await reconcileAudioConfiguration(stream) }
+  }
+
+  /// Runs with `audioUpdateInFlight` set; clears it before returning.
+  private func reconcileAudioConfiguration(_ stream: SCStream) async {
+    while true {
+      lock.lock()
+      let target = audioEnabled
+      guard !stopped, appliedCapturesAudio != target,
+        let configuration = makeStreamConfigurationLocked(capturesAudio: target)
+      else {
+        audioUpdateInFlight = false
+        lock.unlock()
+        break
+      }
+      lock.unlock()
+      do {
+        try await stream.updateConfiguration(configuration)
+        lock.lock()
+        appliedCapturesAudio = target
+        lock.unlock()
+      } catch {
+        audioLogger.error(
+          "failed to update audio capture configuration: \(error.localizedDescription, privacy: .public)"
+        )
+        lock.lock()
+        audioUpdateInFlight = false
+        lock.unlock()
+        break
+      }
+    }
+    onAudioStateChange(self)
   }
 
   var captureDisplay: SCDisplay? { requestedDisplay }
@@ -292,6 +404,41 @@ final class ScreenCaptureSender: NSObject, SCStreamOutput, SCStreamDelegate {
     return stopped
   }
 
+  private var isAudioEnabledSnapshot: Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return audioEnabled
+  }
+
+  private func setStreamConfigurationTemplate(
+    width: Int, height: Int, pixelFormat: OSType, colorSpaceName: CFString,
+    minimumFrameInterval: CMTime, queueDepth: Int
+  ) {
+    lock.lock()
+    streamConfigurationTemplate = (
+      width: width, height: height, pixelFormat: pixelFormat, colorSpaceName: colorSpaceName,
+      minimumFrameInterval: minimumFrameInterval, queueDepth: queueDepth
+    )
+    lock.unlock()
+  }
+
+  private func makeStreamConfigurationLocked(capturesAudio: Bool) -> SCStreamConfiguration? {
+    guard let template = streamConfigurationTemplate else { return nil }
+    let config = SCStreamConfiguration()
+    config.width = template.width
+    config.height = template.height
+    config.pixelFormat = template.pixelFormat
+    config.colorSpaceName = template.colorSpaceName
+    config.showsCursor = false
+    config.minimumFrameInterval = template.minimumFrameInterval
+    config.queueDepth = template.queueDepth
+    config.capturesAudio = capturesAudio
+    config.excludesCurrentProcessAudio = true
+    config.sampleRate = Int(AudioPacket.sampleRate)
+    config.channelCount = AudioPacket.channelCount
+    return config
+  }
+
   private func setCaptureScale(_ scale: CGFloat) {
     lock.lock()
     captureScale = scale
@@ -340,6 +487,10 @@ final class ScreenCaptureSender: NSObject, SCStreamOutput, SCStreamDelegate {
     didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
     of type: SCStreamOutputType
   ) {
+    if type == .audio {
+      handleAudioSampleBuffer(sampleBuffer)
+      return
+    }
     let attachments =
       CMSampleBufferGetSampleAttachmentsArray(
         sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]]
@@ -576,6 +727,151 @@ final class ScreenCaptureSender: NSObject, SCStreamOutput, SCStreamDelegate {
     diagnosticTimer = timer
     timer.resume()
     lock.unlock()
+  }
+
+  private func handleAudioSampleBuffer(_ sampleBuffer: CMSampleBuffer) {
+    guard !isStoppedSnapshot, isAudioEnabledSnapshot,
+      CMSampleBufferDataIsReady(sampleBuffer)
+    else { return }
+    let frameCount = CMSampleBufferGetNumSamples(sampleBuffer)
+    guard frameCount > 0,
+      let formatDescription = CMSampleBufferGetFormatDescription(sampleBuffer),
+      let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(formatDescription)?.pointee,
+      asbd.mFormatID == kAudioFormatLinearPCM,
+      Int(asbd.mSampleRate.rounded()) == Int(AudioPacket.sampleRate),
+      Int(asbd.mChannelsPerFrame) == AudioPacket.channelCount
+    else { return }
+
+    var bufferListSize = 0
+    CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+      sampleBuffer, bufferListSizeNeededOut: &bufferListSize,
+      bufferListOut: nil, bufferListSize: 0,
+      blockBufferAllocator: nil, blockBufferMemoryAllocator: nil, flags: 0, blockBufferOut: nil)
+    guard bufferListSize > 0 else { return }
+
+    let rawBufferList = UnsafeMutableRawPointer.allocate(
+      byteCount: bufferListSize, alignment: MemoryLayout<AudioBufferList>.alignment)
+    defer { rawBufferList.deallocate() }
+    let ablPointer = rawBufferList.assumingMemoryBound(to: AudioBufferList.self)
+    var blockBuffer: CMBlockBuffer?
+    let status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+      sampleBuffer, bufferListSizeNeededOut: nil,
+      bufferListOut: ablPointer, bufferListSize: bufferListSize,
+      blockBufferAllocator: kCFAllocatorDefault, blockBufferMemoryAllocator: kCFAllocatorDefault,
+      flags: UInt32(kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment),
+      blockBufferOut: &blockBuffer)
+    guard status == noErr else { return }
+
+    // The buffer list points into `blockBuffer`, which must outlive the copy.
+    let extracted = withExtendedLifetime(blockBuffer) {
+      Self.extractInterleavedFloat32Stereo(
+        from: UnsafeMutableAudioBufferListPointer(ablPointer), asbd: asbd, frameCount: frameCount)
+    }
+    guard let interleaved = extracted else { return }
+
+    lock.lock()
+    guard !stopped, audioEnabled, pendingAudioSends < Self.maxPendingAudioSends else {
+      lock.unlock()
+      return
+    }
+    let startingSequence = nextAudioSequence
+    let packets: [AudioPacket]
+    do {
+      packets = try AudioPacket.packets(startingSequence: startingSequence, pcmData: interleaved)
+    } catch {
+      lock.unlock()
+      return
+    }
+    nextAudioSequence &+= UInt64(packets.count)
+    pendingAudioSends += 1
+    lock.unlock()
+
+    audioSendQueue.async { [weak self] in
+      guard let self else { return }
+      defer {
+        self.lock.lock()
+        self.pendingAudioSends -= 1
+        self.lock.unlock()
+      }
+      guard !self.isStoppedSnapshot, self.isAudioEnabledSnapshot else { return }
+      do {
+        for packet in packets {
+          try self.connection.send(.audio, packet.encoded)
+        }
+      } catch {
+        self.onFailure(error)
+      }
+    }
+  }
+
+  private static func extractInterleavedFloat32Stereo(
+    from abl: UnsafeMutableAudioBufferListPointer,
+    asbd: AudioStreamBasicDescription,
+    frameCount: Int
+  ) -> Data? {
+    let isFloat = (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0
+    let isSignedInt = (asbd.mFormatFlags & kAudioFormatFlagIsSignedInteger) != 0
+    let isNonInterleaved = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
+
+    var data = Data(count: frameCount * AudioPacket.bytesPerFrame)
+    let copied = data.withUnsafeMutableBytes { dstRaw -> Bool in
+      guard let dstBase = dstRaw.baseAddress else { return false }
+      let dst = dstBase.assumingMemoryBound(to: UInt32.self)
+      if isFloat && asbd.mBitsPerChannel == 32 {
+        if isNonInterleaved {
+          guard abl.count >= 2,
+            let leftData = abl[0].mData,
+            let rightData = abl[1].mData,
+            Int(abl[0].mDataByteSize) >= frameCount * MemoryLayout<Float>.size,
+            Int(abl[1].mDataByteSize) >= frameCount * MemoryLayout<Float>.size
+          else { return false }
+          let left = leftData.assumingMemoryBound(to: Float.self)
+          let right = rightData.assumingMemoryBound(to: Float.self)
+          for i in 0..<frameCount {
+            dst[i * 2] = left[i].bitPattern.littleEndian
+            dst[i * 2 + 1] = right[i].bitPattern.littleEndian
+          }
+          return true
+        } else {
+          guard let interleavedData = abl.first?.mData,
+            Int(abl.first?.mDataByteSize ?? 0) >= frameCount * AudioPacket.bytesPerFrame
+          else { return false }
+          let src = interleavedData.assumingMemoryBound(to: Float.self)
+          for i in 0..<(frameCount * 2) {
+            dst[i] = src[i].bitPattern.littleEndian
+          }
+          return true
+        }
+      } else if isSignedInt && asbd.mBitsPerChannel == 16 {
+        let scale: Float = 1.0 / 32768.0
+        if isNonInterleaved {
+          guard abl.count >= 2,
+            let leftData = abl[0].mData,
+            let rightData = abl[1].mData,
+            Int(abl[0].mDataByteSize) >= frameCount * MemoryLayout<Int16>.size,
+            Int(abl[1].mDataByteSize) >= frameCount * MemoryLayout<Int16>.size
+          else { return false }
+          let left = leftData.assumingMemoryBound(to: Int16.self)
+          let right = rightData.assumingMemoryBound(to: Int16.self)
+          for i in 0..<frameCount {
+            dst[i * 2] = (Float(left[i]) * scale).bitPattern.littleEndian
+            dst[i * 2 + 1] = (Float(right[i]) * scale).bitPattern.littleEndian
+          }
+          return true
+        } else {
+          guard let interleavedData = abl.first?.mData,
+            Int(abl.first?.mDataByteSize ?? 0) >= frameCount * 2 * MemoryLayout<Int16>.size
+          else { return false }
+          let src = interleavedData.assumingMemoryBound(to: Int16.self)
+          for i in 0..<(frameCount * 2) {
+            dst[i] = (Float(src[i]) * scale).bitPattern.littleEndian
+          }
+          return true
+        }
+      }
+      return false
+    }
+    return copied ? data : nil
   }
 
   private func mergeDirtyRects(_ old: [CGRect]?, _ new: [CGRect]?) -> [CGRect]? {

@@ -57,7 +57,7 @@ targets:
         INFOPLIST_KEY_NSScreenCaptureUsageDescription: "macRemote shares the Secondary screen with the Main Mac."
         INFOPLIST_KEY_NSLocalNetworkUsageDescription: "Find and connect to macRemote on your local network."
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.utilities
-        MARKETING_VERSION: 0.1.0
+        MARKETING_VERSION: 0.2.0
         CURRENT_PROJECT_VERSION: 1
   MacRemoteVirtualDisplay:
     configFiles:

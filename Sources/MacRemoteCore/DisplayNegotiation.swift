@@ -47,6 +47,7 @@ public enum DisplayNegotiation {
   public static func send(
     _ decision: DisplaySelectionDecision, over connection: RecordConnection,
     videoSettings: InitialVideoSettings,
+    audioEnabled: Bool? = nil,
     timestamp: UInt64 = DispatchTime.now().uptimeNanoseconds
   ) throws {
     guard decision.shouldSend else { return }
@@ -56,14 +57,18 @@ public enum DisplayNegotiation {
     try connection.send(.control, ControlMessage.setCompression(
       videoSettings.compression, bitRateMbps: videoSettings.bitRateMbps,
       maximumInFlight: videoSettings.maximumInFlight).encoded)
+    if let audioEnabled {
+      try connection.send(.control, ControlMessage.setAudioEnabled(audioEnabled).encoded)
+    }
     try connection.send(.control, ControlMessage.selectDisplay(decision.selection).encoded)
   }
 
   /// Waits through setup traffic, replying to heartbeat probes and ignoring stale input.
   public static func receiveSetup(over connection: RecordConnection) throws
-    -> (selection: DisplaySelection, videoSettings: InitialVideoSettings)
+    -> (selection: DisplaySelection, videoSettings: InitialVideoSettings, audioEnabled: Bool)
   {
     var videoSettings: InitialVideoSettings?
+    var audioEnabled = true
     while true {
       let (channel, payload) = try connection.receive()
       if channel == .input {
@@ -79,9 +84,11 @@ public enum DisplayNegotiation {
       case .setCompression(let compression, let bitRate, let maximumInFlight):
         videoSettings = try InitialVideoSettings(
           compression: compression, bitRateMbps: bitRate, maximumInFlight: maximumInFlight)
+      case .setAudioEnabled(let enabled):
+        audioEnabled = enabled
       case .selectDisplay(let selection):
         guard let videoSettings else { throw RemoteError.invalidRecord }
-        return (selection, videoSettings)
+        return (selection, videoSettings, audioEnabled)
       case .bye:
         throw RemoteError.peerRequestedDisconnect
       default:
