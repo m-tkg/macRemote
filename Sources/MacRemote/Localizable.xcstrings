@@ -2550,6 +2550,57 @@
           }
         }
       }
+    },
+    "接続を切断して閉じますか？": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Disconnect and close the window?"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "接続を切断して閉じますか？"
+          }
+        }
+      }
+    },
+    "ウィンドウを閉じると、Secondary との接続を切断します。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Closing the window ends the connection to the Secondary Mac."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ウィンドウを閉じると、Secondary との接続を切断します。"
+          }
+        }
+      }
+    },
+    "切断して閉じる": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Disconnect and Close"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "切断して閉じる"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

@@ -291,8 +291,61 @@ private struct MenuBarContents: View {
   }
 }
 
+/// Sits in front of SwiftUI's window delegate to ask before a window closes a live session.
+/// Every other delegate message goes to the original delegate unchanged.
+final class SessionWindowCloseGuard: NSObject, NSWindowDelegate {
+  private weak var original: NSWindowDelegate?
+  private let shouldConfirm: () -> Bool
+  private let disconnect: () -> Void
+  private var isAsking = false
+
+  init(
+    original: NSWindowDelegate?, shouldConfirm: @escaping () -> Bool,
+    disconnect: @escaping () -> Void
+  ) {
+    self.original = original
+    self.shouldConfirm = shouldConfirm
+    self.disconnect = disconnect
+  }
+
+  override func responds(to selector: Selector!) -> Bool {
+    super.responds(to: selector) || original?.responds(to: selector) == true
+  }
+
+  override func forwardingTarget(for selector: Selector!) -> Any? {
+    original?.responds(to: selector) == true ? original : nil
+  }
+
+  func windowShouldClose(_ sender: NSWindow) -> Bool {
+    if original?.windowShouldClose?(sender) == false { return false }
+    guard shouldConfirm() else { return true }
+    guard !isAsking else { return false }
+    isAsking = true
+    let alert = NSAlert()
+    alert.alertStyle = .warning
+    alert.messageText = L10n.string("接続を切断して閉じますか？")
+    alert.informativeText = L10n.string("ウィンドウを閉じると、Secondary との接続を切断します。")
+    alert.addButton(withTitle: L10n.string("切断して閉じる"))
+    alert.addButton(withTitle: L10n.string("キャンセル"))
+    alert.beginSheetModal(for: sender) { [weak self, weak sender] response in
+      guard let self else { return }
+      self.isAsking = false
+      guard response == .alertFirstButtonReturn, let sender else { return }
+      self.disconnect()
+      // `close` skips `windowShouldClose`, so the dialog does not appear again.
+      sender.close()
+    }
+    return false
+  }
+}
+
 final class MacRemoteAppDelegate: NSObject, NSApplicationDelegate {
   weak var mainWindow: NSWindow?
+  /// Set by the main window: whether closing it would end a session, and how to end it.
+  var sessionCloseHandlers: (shouldConfirm: () -> Bool, disconnect: () -> Void)? {
+    didSet { if let mainWindow { installCloseGuard(on: mainWindow) } }
+  }
+  private var closeGuards: [ObjectIdentifier: SessionWindowCloseGuard] = [:]
   var openMainWindow: (() -> Void)?
   private var pendingOpenRequest = false
   private var activateWhenWindowAppears = false
@@ -328,6 +381,7 @@ final class MacRemoteAppDelegate: NSObject, NSApplicationDelegate {
 
   func setMainWindow(_ window: NSWindow?) {
     mainWindow = window
+    if let window { installCloseGuard(on: window) }
     guard let window, activateWhenWindowAppears else { return }
     activateWhenWindowAppears = false
     activate(window)
@@ -352,6 +406,18 @@ final class MacRemoteAppDelegate: NSObject, NSApplicationDelegate {
     }
   }
 
+  /// Wraps the window's delegate once; called again if SwiftUI replaces the delegate.
+  private func installCloseGuard(on window: NSWindow) {
+    guard let handlers = sessionCloseHandlers, !(window.delegate is SessionWindowCloseGuard)
+    else { return }
+    let closeGuard = SessionWindowCloseGuard(
+      original: window.delegate, shouldConfirm: handlers.shouldConfirm,
+      disconnect: handlers.disconnect)
+    // The window holds its delegate weakly.
+    closeGuards[ObjectIdentifier(window)] = closeGuard
+    window.delegate = closeGuard
+  }
+
   private func activate(_ window: NSWindow) {
     if window.isMiniaturized { window.deminiaturize(nil) }
     window.makeKeyAndOrderFront(nil)
@@ -373,6 +439,7 @@ final class MacRemoteAppDelegate: NSObject, NSApplicationDelegate {
       closingWindow.sheetParent == nil
     else { return }
     if closingWindow === mainWindow { mainWindow = nil }
+    closeGuards.removeValue(forKey: ObjectIdentifier(closingWindow))
     DispatchQueue.main.async {
       guard !self.activateWhenWindowAppears, self.mainWindow == nil else { return }
       let hasVisibleWindow = NSApp.windows.contains {
@@ -409,6 +476,13 @@ private struct MainWindow: View {
       .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
     .onAppear {
+      appDelegate.sessionCloseHandlers = (
+        shouldConfirm: { [weak model] in
+          guard let model else { return false }
+          return model.settings.role == .main && (model.connected || model.connecting)
+        },
+        disconnect: { [weak model] in model?.disconnect() }
+      )
       if let hostWindow {
         appDelegate.setMainWindow(hostWindow)
         isFullScreen = hostWindow.styleMask.contains(.fullScreen)

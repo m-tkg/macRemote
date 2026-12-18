@@ -1210,4 +1210,38 @@ final class RemoteSessionModelTests: MemoryStoreTestCase {
     }
     throw NSError(domain: "RemoteSessionModelTests", code: 2)
   }
+
+  func testSessionWindowCloseGuardAsksOnlyDuringSessionAndForwardsDelegateCalls() {
+    final class OriginalDelegate: NSObject, NSWindowDelegate {
+      var allowClose = true
+      var resized = 0
+      func windowShouldClose(_ sender: NSWindow) -> Bool { allowClose }
+      func windowDidResize(_ notification: Notification) { resized += 1 }
+    }
+    let window = NSWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 100, height: 100),
+      styleMask: [.titled, .closable], backing: .buffered, defer: true)
+    window.isReleasedWhenClosed = false
+    let original = OriginalDelegate()
+    var inSession = false
+    var disconnects = 0
+    let closeGuard = SessionWindowCloseGuard(
+      original: original, shouldConfirm: { inSession }, disconnect: { disconnects += 1 })
+
+    XCTAssertTrue(closeGuard.windowShouldClose(window))
+    original.allowClose = false
+    XCTAssertFalse(closeGuard.windowShouldClose(window))
+    original.allowClose = true
+
+    XCTAssertTrue(closeGuard.responds(to: #selector(NSWindowDelegate.windowDidResize(_:))))
+    (closeGuard as NSWindowDelegate).windowDidResize?(
+      Notification(name: NSWindow.didResizeNotification, object: window))
+    XCTAssertEqual(original.resized, 1)
+
+    // During a session the window stays open until the dialog is answered.
+    inSession = true
+    XCTAssertFalse(closeGuard.windowShouldClose(window))
+    XCTAssertEqual(disconnects, 0)
+    window.attachedSheet.map { window.endSheet($0) }
+  }
 }
