@@ -244,8 +244,9 @@ public enum NetworkInterfaceSelection {
     from candidates: [NetworkInterfaceCandidate]
   ) -> [(candidate: NetworkInterfaceCandidate, address: String)] {
     candidates.compactMap { candidate in
+      // VPN tunnels such as utun also carry a default route; only physical LAN links count.
       guard candidate.isUp, !candidate.isLoopback, candidate.hasDefaultRoute,
-        candidate.name != "bridge0",
+        candidate.name != "bridge0", !isExcludedName(candidate.name),
         let address = candidate.ipv4Addresses.sorted().first(where: { !isLinkLocalIPv4($0) })
       else { return nil }
       return (candidate, address)

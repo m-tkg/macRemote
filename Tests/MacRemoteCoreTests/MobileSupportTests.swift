@@ -114,6 +114,9 @@ final class MobileSupportTests: XCTestCase {
       NetworkInterfaceCandidate(
         name: "en5", ipv4Addresses: ["169.254.9.9"], isUp: true, isWired: true),
       NetworkInterfaceCandidate(
+        name: "utun4", ipv4Addresses: ["100.64.0.5"], isUp: true, isWired: false,
+        hasDefaultRoute: true),
+      NetworkInterfaceCandidate(
         name: "en7", ipv4Addresses: ["192.0.2.40"], isUp: false, isWired: true,
         hasDefaultRoute: true),
     ]
