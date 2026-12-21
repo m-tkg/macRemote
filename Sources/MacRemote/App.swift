@@ -3,6 +3,7 @@ import AppKit
 import Combine
 import Foundation
 import MacRemoteCore
+import ServiceManagement
 import SwiftUI
 
 private let showMainWindowNotification = Notification.Name("com.mtkg.macRemote.showMainWindow")
@@ -556,13 +557,65 @@ private final class WindowReaderView: NSView {
   override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
+/// Reflects `SMAppService.mainApp`, which the user can also change in System Settings.
+@MainActor
+private final class LoginItemController: ObservableObject {
+  @Published private(set) var status = SMAppService.mainApp.status
+  @Published private(set) var errorMessage: String?
+  private var observer: NSObjectProtocol?
+
+  init() {
+    observer = NotificationCenter.default.addObserver(
+      forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
+    ) { [weak self] _ in
+      MainActor.assumeIsolated { self?.refresh() }
+    }
+  }
+
+  deinit {
+    if let observer { NotificationCenter.default.removeObserver(observer) }
+  }
+
+  var enabled: Bool { status == .enabled || status == .requiresApproval }
+  var requiresApproval: Bool { status == .requiresApproval }
+
+  func setEnabled(_ enabled: Bool) {
+    errorMessage = nil
+    do {
+      if enabled { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+    } catch {
+      errorMessage = L10n.format("ログイン時の起動を変更できませんでした: %@", error.localizedDescription)
+    }
+    refresh()
+  }
+
+  func refresh() { status = SMAppService.mainApp.status }
+}
+
 private struct SettingsPanel: View {
   @ObservedObject var settings: AppSettings
   @ObservedObject var model: RemoteSessionModel
+  @StateObject private var loginItem = LoginItemController()
 
   var body: some View {
     Form {
       Section("基本設定") {
+        VStack(alignment: .leading, spacing: 6) {
+          Toggle("ログイン時に起動", isOn: Binding(
+            get: { loginItem.enabled },
+            set: { loginItem.setEnabled($0) }))
+          if loginItem.requiresApproval {
+            HStack {
+              Text("システム設定で MacRemote のログイン時の起動を許可してください")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+              Spacer()
+              Button("システム設定を開く") { SMAppService.openSystemSettingsLoginItems() }
+            }
+          }
+          if let message = loginItem.errorMessage {
+            Text(message).font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+          }
+        }
         LabeledContent("役割") {
           Picker("役割", selection: $settings.role) {
             ForEach(DeviceRole.allCases) { role in Text(role.title).tag(role) }
