@@ -990,6 +990,13 @@ final class RemoteSessionModel: ObservableObject {
     }
   }
 
+  /// Sends a registered key combination to the remote Mac as one press and release.
+  func sendKeyShortcut(_ shortcut: KeyShortcut) {
+    for event in shortcut.inputEvents(timestamp: DispatchTime.now().uptimeNanoseconds) {
+      sendInputEvent(event)
+    }
+  }
+
   func setClipboardSharingEnabled(_ enabled: Bool) {
     guard Thread.isMainThread else {
       DispatchQueue.main.async { [weak self] in self?.setClipboardSharingEnabled(enabled) }

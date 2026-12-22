@@ -497,7 +497,7 @@ private struct MainWindow: View {
     VStack(spacing: 0) {
       Group {
         if model.sessionRole == .main, model.connected {
-          RemoteDisplay(model: model, isFullScreen: isFullScreen)
+          RemoteDisplay(model: model, shortcuts: settings.keyShortcuts, isFullScreen: isFullScreen)
         } else if model.sessionRole == .secondary {
           SecondaryStatus(model: model)
         } else {
@@ -701,6 +701,27 @@ private struct SettingsPanel: View {
         Text("この Mac からほかの Mac に接続したときに使います。接続された側は、接続してきた Mac の設定に従います")
           .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
       }
+      Section {
+        ForEach(settings.keyShortcuts) { shortcut in
+          HStack {
+            Text(shortcut.title).font(.body.monospaced())
+            Spacer()
+            Button(role: .destructive) {
+              settings.keyShortcuts.removeAll { $0.id == shortcut.id }
+            } label: {
+              Image(systemName: "trash")
+            }
+            .buttonStyle(.borderless)
+            .help(L10n.string("削除"))
+          }
+        }
+        KeyShortcutEditor(settings: settings)
+      } header: {
+        Text("送信するショートカット")
+      } footer: {
+        Text("登録したキーの組み合わせは、接続中の画面の左上に「表示画面」と並んでボタンで表示されます。押すと相手の Mac に送ります。この Mac が先に使ってしまうショートカット（⌃Space など）も送れます")
+          .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+      }
       Section("共有と許可") {
         Toggle("クリップボードを共有", isOn: $settings.clipboardSharingEnabled)
         Toggle("音声を転送", isOn: $settings.audioSharingEnabled)
@@ -751,6 +772,94 @@ private struct SettingsPanel: View {
       model.refreshInterfaceOptions(savedName: settings.interfaceName)
     }
   }
+}
+
+/// Builds a key combination from modifier toggles and a key, or by pressing it.
+private struct KeyShortcutEditor: View {
+  @ObservedObject var settings: AppSettings
+  @StateObject private var recorder = KeyShortcutRecorder()
+  @State private var modifiers: UInt64 = 0
+  @State private var keyCode: UInt16 = MacKeyCode.space
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      HStack(spacing: 6) {
+        ForEach(KeyShortcut.modifierKeys, id: \.flag) { modifier in
+          Toggle(modifier.symbol, isOn: Binding(
+            get: { modifiers & modifier.flag != 0 },
+            set: { on in modifiers = on ? modifiers | modifier.flag : modifiers & ~modifier.flag }))
+            .toggleStyle(.button)
+        }
+        Picker("キー", selection: $keyCode) {
+          ForEach(KeyShortcut.keys, id: \.code) { key in Text(key.label).tag(key.code) }
+        }
+        .labelsHidden()
+        .frame(width: 110)
+        Text(candidate.title).font(.body.monospaced()).foregroundStyle(.secondary)
+        Spacer()
+        Button(recorder.isRecording ? L10n.string("キーを押してください…") : L10n.string("キーを押して入力")) {
+          if recorder.isRecording { recorder.stop() } else { recorder.start() }
+        }
+        Button("追加") {
+          if settings.addKeyShortcut(candidate) { modifiers = 0 }
+        }
+        .disabled(!canAdd)
+      }
+      if settings.keyShortcuts.count >= AppSettings.maximumKeyShortcuts {
+        Text(L10n.format("登録できるのは %lld 個までです", Int64(AppSettings.maximumKeyShortcuts)))
+          .font(.caption).foregroundStyle(.secondary)
+      } else if isDuplicate {
+        Text("同じ組み合わせが登録済みです").font(.caption).foregroundStyle(.secondary)
+      }
+    }
+    .onAppear {
+      recorder.onRecord = { code, flags in
+        keyCode = code
+        modifiers = flags
+      }
+    }
+    .onDisappear { recorder.stop() }
+  }
+
+  private var candidate: KeyShortcut { KeyShortcut(keyCode: keyCode, modifiers: modifiers) }
+
+  private var isDuplicate: Bool {
+    settings.keyShortcuts.contains { $0.keyCode == keyCode && $0.modifiers == modifiers & KeyShortcut.modifierMask }
+  }
+
+  private var canAdd: Bool {
+    !isDuplicate && settings.keyShortcuts.count < AppSettings.maximumKeyShortcuts
+  }
+}
+
+/// Captures the next key press in this app. Combinations macOS keeps for itself never arrive;
+/// those are set with the toggles instead.
+private final class KeyShortcutRecorder: ObservableObject {
+  @Published private(set) var isRecording = false
+  var onRecord: ((UInt16, UInt64) -> Void)?
+  private var monitor: Any?
+
+  func start() {
+    guard monitor == nil else { return }
+    isRecording = true
+    monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+      guard let self else { return event }
+      let code = UInt16(event.keyCode)
+      guard KeyShortcut.isRegistrable(keyCode: code) else { return nil }
+      let flags = (event.cgEvent?.flags.rawValue ?? 0) & KeyShortcut.modifierMask
+      self.onRecord?(code, flags)
+      self.stop()
+      return nil
+    }
+  }
+
+  func stop() {
+    if let monitor { NSEvent.removeMonitor(monitor) }
+    monitor = nil
+    isRecording = false
+  }
+
+  deinit { stop() }
 }
 
 private struct PeerList: View {
@@ -835,9 +944,12 @@ private struct SecondaryStatus: View {
 
 private struct RemoteDisplay: View {
   @ObservedObject var model: RemoteSessionModel
+  let shortcuts: [KeyShortcut]
   let isFullScreen: Bool
   @State private var isAtTopLeftCorner = false
   @State private var isMenuTracking = false
+  /// Keeps the controls up in full screen while the pointer moves along them.
+  @State private var isHoveringControls = false
 
   var body: some View {
     ZStack(alignment: .bottomTrailing) {
@@ -853,10 +965,16 @@ private struct RemoteDisplay: View {
           .frame(width: 140, height: 56)
           .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
       }
-      if !isFullScreen || isAtTopLeftCorner || isMenuTracking
-      {
-        displayMenu
-          .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+      if !isFullScreen || isAtTopLeftCorner || isMenuTracking || isHoveringControls {
+        HStack(spacing: 8) {
+          displayMenu
+          shortcutButtons
+        }
+        .padding(10)
+        .contentShape(Rectangle())
+        .onHover { isHoveringControls = $0 }
+        .onDisappear { isHoveringControls = false }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
       }
           if model.overlayVisible {
         StatusOverlay(model: model)
@@ -883,6 +1001,7 @@ private struct RemoteDisplay: View {
       if isFullScreen {
         isAtTopLeftCorner = false
         isMenuTracking = false
+        isHoveringControls = false
       }
     }
     .onReceive(NotificationCenter.default.publisher(for: NSMenu.didBeginTrackingNotification)) {
@@ -926,8 +1045,18 @@ private struct RemoteDisplay: View {
     } label: {
       Label("表示画面", systemImage: "display")
     }
+    .fixedSize()
     .disabled(!model.connected || model.availableDisplays.isEmpty)
-    .padding(10)
+  }
+
+  /// One button per registered key combination; each sends it to the remote Mac.
+  private var shortcutButtons: some View {
+    ForEach(shortcuts) { shortcut in
+      Button(shortcut.title) { model.sendKeyShortcut(shortcut) }
+        .fixedSize()
+        .help(L10n.format("%@ を相手の Mac に送る", shortcut.title))
+        .disabled(!model.connected)
+    }
   }
 }
 

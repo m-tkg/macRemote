@@ -53,6 +53,11 @@ final class AppSettings: ObservableObject {
     didSet { defaults.set(mobileAccessEnabled, forKey: "mobileAccessEnabled") }
   }
 
+  /// Key combinations shown as buttons over the remote screen.
+  @Published var keyShortcuts: [KeyShortcut] {
+    didSet { defaults.set(KeyShortcut.encodeList(keyShortcuts), forKey: "keyShortcuts") }
+  }
+
   @Published var showStatisticsOverlay: Bool {
     didSet { defaults.set(showStatisticsOverlay, forKey: "showStatisticsOverlay") }
   }
@@ -131,6 +136,21 @@ final class AppSettings: ObservableObject {
     audioSharingEnabled = defaults.object(forKey: "audioSharingEnabled") as? Bool ?? true
     showStatisticsOverlay = defaults.object(forKey: "showStatisticsOverlay") as? Bool ?? false
     mobileAccessEnabled = defaults.object(forKey: "mobileAccessEnabled") as? Bool ?? false
+    keyShortcuts = KeyShortcut.decodeList(defaults.data(forKey: "keyShortcuts"))
+  }
+
+  static let maximumKeyShortcuts = 10
+
+  /// Adds the shortcut unless the same combination is already registered or the list is full.
+  @discardableResult
+  func addKeyShortcut(_ shortcut: KeyShortcut) -> Bool {
+    guard keyShortcuts.count < Self.maximumKeyShortcuts,
+      !keyShortcuts.contains(where: {
+        $0.keyCode == shortcut.keyCode && $0.modifiers == shortcut.modifiers
+      })
+    else { return false }
+    keyShortcuts.append(shortcut)
+    return true
   }
 
   private var normalizedInterfaceName: String {
