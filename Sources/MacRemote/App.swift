@@ -497,7 +497,9 @@ private struct MainWindow: View {
     VStack(spacing: 0) {
       Group {
         if model.sessionRole == .main, model.connected {
-          RemoteDisplay(model: model, shortcuts: settings.keyShortcuts, isFullScreen: isFullScreen)
+          RemoteDisplay(
+            model: model, shortcuts: settings.keyShortcuts,
+            alwaysShowControls: settings.alwaysShowControlsInFullScreen, isFullScreen: isFullScreen)
         } else if model.sessionRole == .secondary {
           SecondaryStatus(model: model)
         } else {
@@ -716,6 +718,11 @@ private struct SettingsPanel: View {
           }
         }
         KeyShortcutEditor(settings: settings)
+        VStack(alignment: .leading, spacing: 6) {
+          Toggle("フルスクリーンでも左上のボタンを常に表示", isOn: $settings.alwaysShowControlsInFullScreen)
+          Text("オフのときは、ポインタを左上の角に持っていくと「表示画面」とショートカットのボタンが出ます")
+            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
       } header: {
         Text("送信するショートカット")
       } footer: {
@@ -945,6 +952,7 @@ private struct SecondaryStatus: View {
 private struct RemoteDisplay: View {
   @ObservedObject var model: RemoteSessionModel
   let shortcuts: [KeyShortcut]
+  let alwaysShowControls: Bool
   let isFullScreen: Bool
   @State private var isAtTopLeftCorner = false
   @State private var isMenuTracking = false
@@ -965,7 +973,9 @@ private struct RemoteDisplay: View {
           .frame(width: 140, height: 56)
           .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
       }
-      if !isFullScreen || isAtTopLeftCorner || isMenuTracking || isHoveringControls {
+      if !isFullScreen || alwaysShowControls || isAtTopLeftCorner || isMenuTracking
+        || isHoveringControls
+      {
         HStack(spacing: 8) {
           displayMenu
           shortcutButtons

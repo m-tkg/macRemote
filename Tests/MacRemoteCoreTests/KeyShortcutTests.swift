@@ -56,6 +56,16 @@ final class KeyShortcutTests: XCTestCase {
     XCTAssertEqual(settings.keyShortcuts.count, AppSettings.maximumKeyShortcuts)
   }
 
+  func testAlwaysShowControlsInFullScreenDefaultsOffAndPersists() throws {
+    let suite = "com.mtkg.macRemote.tests.\(UUID().uuidString)"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let settings = AppSettings(defaults: defaults)
+    XCTAssertFalse(settings.alwaysShowControlsInFullScreen)
+    settings.alwaysShowControlsInFullScreen = true
+    XCTAssertTrue(AppSettings(defaults: defaults).alwaysShowControlsInFullScreen)
+  }
+
   func testInvalidSavedShortcutsAreDropped() {
     let data = KeyShortcut.encodeList([
       KeyShortcut(keyCode: MacKeyCode.command, modifiers: 0),

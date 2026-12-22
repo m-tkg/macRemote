@@ -58,6 +58,12 @@ final class AppSettings: ObservableObject {
     didSet { defaults.set(KeyShortcut.encodeList(keyShortcuts), forKey: "keyShortcuts") }
   }
 
+  /// In full screen, keeps the display menu and shortcut buttons up instead of showing them
+  /// only while the pointer is at the top-left corner.
+  @Published var alwaysShowControlsInFullScreen: Bool {
+    didSet { defaults.set(alwaysShowControlsInFullScreen, forKey: "alwaysShowControlsInFullScreen") }
+  }
+
   @Published var showStatisticsOverlay: Bool {
     didSet { defaults.set(showStatisticsOverlay, forKey: "showStatisticsOverlay") }
   }
@@ -137,6 +143,8 @@ final class AppSettings: ObservableObject {
     showStatisticsOverlay = defaults.object(forKey: "showStatisticsOverlay") as? Bool ?? false
     mobileAccessEnabled = defaults.object(forKey: "mobileAccessEnabled") as? Bool ?? false
     keyShortcuts = KeyShortcut.decodeList(defaults.data(forKey: "keyShortcuts"))
+    alwaysShowControlsInFullScreen =
+      defaults.object(forKey: "alwaysShowControlsInFullScreen") as? Bool ?? false
   }
 
   static let maximumKeyShortcuts = 10

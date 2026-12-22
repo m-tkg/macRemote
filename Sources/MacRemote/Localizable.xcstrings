@@ -3078,6 +3078,40 @@
         }
       }
     },
+    "フルスクリーンでも左上のボタンを常に表示": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Always show the top-left buttons in full screen"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "フルスクリーンでも左上のボタンを常に表示"
+          }
+        }
+      }
+    },
+    "オフのときは、ポインタを左上の角に持っていくと「表示画面」とショートカットのボタンが出ます": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "When off, move the pointer to the top-left corner to show Display and the shortcut buttons."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "オフのときは、ポインタを左上の角に持っていくと「表示画面」とショートカットのボタンが出ます"
+          }
+        }
+      }
+    },
     "iPhone・iPad から Wi-Fi で接続できるようにする": {
       "extractionState": "manual",
       "localizations": {

@@ -50,7 +50,7 @@ The optional `make install`, `make deploy`, and `make zip` targets also build a 
 
 A Mac that is already in a session, as Main or as Secondary, shows as in use and does not accept another connection until that session ends. The video settings apply when the Mac connects out; a Mac that is connected to follows the settings of the Mac that connected. A session always starts on one of the connected Mac's existing screens, so connecting adds no display; choose **Virtual Display** from the display menu to add one for the session.
 
-Shortcuts that the Main Mac handles itself, such as Control-Space for Spotlight or input sources, never reach the remote screen when typed. Register them under **Shortcuts to Send** in Settings, either with the modifier buttons and key menu or by pressing the keys; each one then appears as a button next to the display menu, and clicking it sends the combination to the other Mac.
+Shortcuts that the Main Mac handles itself, such as Control-Space for Spotlight or input sources, never reach the remote screen when typed. Register them under **Shortcuts to Send** in Settings, either with the modifier buttons and key menu or by pressing the keys; each one then appears as a button next to the display menu, and clicking it sends the combination to the other Mac. In full screen these controls appear when the pointer reaches the top-left corner; turn on **Always show the top-left buttons in full screen** to keep them visible.
 
 ### iPhone and iPad
 
@@ -125,7 +125,7 @@ MR_SECONDARY_HOST = secondary.local
 
 Main・Secondary のどちらかで接続中の Mac は「接続中」と表示され、その接続が終わるまでほかの接続を受け付けません。映像の設定は、その Mac から接続したときに使います。接続された側は、接続してきた Mac の設定に従います。接続直後は必ず相手の Mac の既存の画面を映すので、接続しただけで画面が増えることはありません。画面を追加したいときは、表示画面のメニューから **仮想ディスプレイ** を選びます。
 
-Spotlight や入力ソースの切り替え（⌃Space など）のように Main 側の Mac が先に使うショートカットは、キーを押しても相手に届きません。設定画面の **送信するショートカット** で、修飾キーのボタンとキーのメニュー、またはキーを押して登録すると、表示画面のメニューの隣にボタンが出ます。押すとその組み合わせを相手の Mac に送ります。
+Spotlight や入力ソースの切り替え（⌃Space など）のように Main 側の Mac が先に使うショートカットは、キーを押しても相手に届きません。設定画面の **送信するショートカット** で、修飾キーのボタンとキーのメニュー、またはキーを押して登録すると、表示画面のメニューの隣にボタンが出ます。押すとその組み合わせを相手の Mac に送ります。フルスクリーンではポインタを左上の角に持っていくと出ます。**フルスクリーンでも左上のボタンを常に表示** をオンにすると、常に表示されます。
 
 ### iPhone と iPad
 
