@@ -973,19 +973,20 @@ private struct RemoteDisplay: View {
           .frame(width: 140, height: 56)
           .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
       }
-      if !isFullScreen || alwaysShowControls || isAtTopLeftCorner || isMenuTracking
-        || isHoveringControls
-      {
-        HStack(spacing: 8) {
-          displayMenu
-          shortcutButtons
-        }
-        .padding(10)
-        .contentShape(Rectangle())
-        .onHover { isHoveringControls = $0 }
-        .onDisappear { isHoveringControls = false }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+      // The controls stay in the view tree and only fade in and out. Adding and removing buttons
+      // while the menu bar is open makes SwiftUI rebuild the open main menu, which AppKit
+      // rejects with an exception (seen in full screen when the pointer reached the menu bar).
+      HStack(spacing: 8) {
+        displayMenu
+        shortcutButtons
       }
+      .padding(10)
+      .contentShape(Rectangle())
+      .onHover { isHoveringControls = $0 }
+      .opacity(controlsVisible ? 1 : 0)
+      .allowsHitTesting(controlsVisible)
+      .accessibilityHidden(!controlsVisible)
+      .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
           if model.overlayVisible {
         StatusOverlay(model: model)
           .padding(10)
@@ -1022,6 +1023,11 @@ private struct RemoteDisplay: View {
     }
   }
 
+  private var controlsVisible: Bool {
+    !isFullScreen || alwaysShowControls || isAtTopLeftCorner || isMenuTracking
+      || isHoveringControls
+  }
+
   private var displayMenu: some View {
     Menu {
       Button("フルスクリーン切替") { model.toggleFullScreen() }
@@ -1056,6 +1062,7 @@ private struct RemoteDisplay: View {
       Label("表示画面", systemImage: "display")
     }
     .fixedSize()
+    .focusable(false)
     .disabled(!model.connected || model.availableDisplays.isEmpty)
   }
 
@@ -1065,6 +1072,7 @@ private struct RemoteDisplay: View {
       Button(shortcut.title) { model.sendKeyShortcut(shortcut) }
         .fixedSize()
         .help(L10n.format("%@ を相手の Mac に送る", shortcut.title))
+        .focusable(false)
         .disabled(!model.connected)
     }
   }
