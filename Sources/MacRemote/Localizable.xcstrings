@@ -2925,19 +2925,19 @@
         }
       }
     },
-    "登録したキーの組み合わせは、接続中の画面の左上に「表示画面」と並んでボタンで表示されます。押すと相手の Mac に送ります。この Mac が先に使ってしまうショートカット（⌃Space など）も送れます": {
+    "登録したキーの組み合わせは、接続中のウィンドウのタイトルバーに「表示画面」と並んでボタンで表示されます。押すと相手の Mac に送ります。この Mac が先に使ってしまうショートカット（⌃Space など）も送れます": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Each key combination appears as a button next to Display at the top left of the remote screen. Click it to send the combination to the other Mac, including shortcuts this Mac would otherwise handle itself, such as ⌃Space."
+            "value": "Each key combination appears as a button next to Display in the title bar of the session window. Click it to send the combination to the other Mac, including shortcuts this Mac would otherwise handle itself, such as ⌃Space."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "登録したキーの組み合わせは、接続中の画面の左上に「表示画面」と並んでボタンで表示されます。押すと相手の Mac に送ります。この Mac が先に使ってしまうショートカット（⌃Space など）も送れます"
+            "value": "登録したキーの組み合わせは、接続中のウィンドウのタイトルバーに「表示画面」と並んでボタンで表示されます。押すと相手の Mac に送ります。この Mac が先に使ってしまうショートカット（⌃Space など）も送れます"
           }
         }
       }
@@ -3078,36 +3078,36 @@
         }
       }
     },
-    "フルスクリーンでも左上のボタンを常に表示": {
+    "フルスクリーンでもタイトルバーのボタンを常に表示": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Always show the top-left buttons in full screen"
+            "value": "Always show the title bar buttons in full screen"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "フルスクリーンでも左上のボタンを常に表示"
+            "value": "フルスクリーンでもタイトルバーのボタンを常に表示"
           }
         }
       }
     },
-    "オフのときは、ポインタを左上の角に持っていくと「表示画面」とショートカットのボタンが出ます": {
+    "「表示画面」とショートカットのボタンはタイトルバーに並びます。オフのときは、フルスクリーンで画面の上端にポインタを持っていくと出ます": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "When off, move the pointer to the top-left corner to show Display and the shortcut buttons."
+            "value": "Display and the shortcut buttons sit in the title bar. When off, they appear in full screen when the pointer reaches the top edge."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "オフのときは、ポインタを左上の角に持っていくと「表示画面」とショートカットのボタンが出ます"
+            "value": "「表示画面」とショートカットのボタンはタイトルバーに並びます。オフのときは、フルスクリーンで画面の上端にポインタを持っていくと出ます"
           }
         }
       }

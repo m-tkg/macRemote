@@ -206,6 +206,8 @@ struct MacRemoteApp: App {
           Text("いまの接続を切断して、この Mac から接続します。ペアリング済みの機器だけが切断できます")
         }
     }
+    // A slim title bar holds the session controls without taking much from the remote screen.
+    .windowToolbarStyle(.unifiedCompact)
     Window("設定", id: "settings") {
       SettingsPanel(settings: settings, model: model)
         .frame(minWidth: 780)
@@ -517,7 +519,7 @@ private struct MainWindow: View {
         if model.sessionRole == .main, model.connected {
           RemoteDisplay(
             model: model, shortcuts: settings.keyShortcuts,
-            alwaysShowControls: settings.alwaysShowControlsInFullScreen, isFullScreen: isFullScreen)
+            alwaysShowControls: settings.alwaysShowControlsInFullScreen)
         } else if model.sessionRole == .secondary {
           SecondaryStatus(model: model)
         } else {
@@ -737,14 +739,14 @@ private struct SettingsPanel: View {
         }
         KeyShortcutEditor(settings: settings)
         VStack(alignment: .leading, spacing: 6) {
-          Toggle("フルスクリーンでも左上のボタンを常に表示", isOn: $settings.alwaysShowControlsInFullScreen)
-          Text("オフのときは、ポインタを左上の角に持っていくと「表示画面」とショートカットのボタンが出ます")
+          Toggle("フルスクリーンでもタイトルバーのボタンを常に表示", isOn: $settings.alwaysShowControlsInFullScreen)
+          Text("「表示画面」とショートカットのボタンはタイトルバーに並びます。オフのときは、フルスクリーンで画面の上端にポインタを持っていくと出ます")
             .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
       } header: {
         Text("送信するショートカット")
       } footer: {
-        Text("登録したキーの組み合わせは、接続中の画面の左上に「表示画面」と並んでボタンで表示されます。押すと相手の Mac に送ります。この Mac が先に使ってしまうショートカット（⌃Space など）も送れます")
+        Text("登録したキーの組み合わせは、接続中のウィンドウのタイトルバーに「表示画面」と並んでボタンで表示されます。押すと相手の Mac に送ります。この Mac が先に使ってしまうショートカット（⌃Space など）も送れます")
           .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
       }
       Section("共有と許可") {
@@ -972,11 +974,6 @@ private struct RemoteDisplay: View {
   @ObservedObject var model: RemoteSessionModel
   let shortcuts: [KeyShortcut]
   let alwaysShowControls: Bool
-  let isFullScreen: Bool
-  @State private var isAtTopLeftCorner = false
-  @State private var isMenuTracking = false
-  /// Keeps the controls up in full screen while the pointer moves along them.
-  @State private var isHoveringControls = false
 
   var body: some View {
     ZStack(alignment: .bottomTrailing) {
@@ -987,26 +984,7 @@ private struct RemoteDisplay: View {
       .aspectRatio(model.aspectRatio, contentMode: .fit)
       .frame(maxWidth: .infinity, maxHeight: .infinity)
       .background(.black)
-      if isFullScreen {
-        CornerHoverTracker(isHovering: $isAtTopLeftCorner)
-          .frame(width: 140, height: 56)
-          .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-      }
-      // The controls stay in the view tree and only fade in and out. Adding and removing buttons
-      // while the menu bar is open makes SwiftUI rebuild the open main menu, which AppKit
-      // rejects with an exception (seen in full screen when the pointer reached the menu bar).
-      HStack(spacing: 8) {
-        displayMenu
-        shortcutButtons
-      }
-      .padding(10)
-      .contentShape(Rectangle())
-      .onHover { isHoveringControls = $0 }
-      .opacity(controlsVisible ? 1 : 0)
-      .allowsHitTesting(controlsVisible)
-      .accessibilityHidden(!controlsVisible)
-      .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-          if model.overlayVisible {
+      if model.overlayVisible {
         StatusOverlay(model: model)
           .padding(10)
       }
@@ -1027,24 +1005,15 @@ private struct RemoteDisplay: View {
         .padding(10)
       }
     }
-    .onChange(of: isFullScreen) { _, isFullScreen in
-      if isFullScreen {
-        isAtTopLeftCorner = false
-        isMenuTracking = false
-        isHoveringControls = false
+    // The display menu and shortcut buttons live in the title bar, so they never cover the
+    // remote screen. In full screen the title bar either stays or appears at the top edge.
+    .toolbar {
+      ToolbarItemGroup(placement: .navigation) {
+        displayMenu
+        shortcutButtons
       }
     }
-    .onReceive(NotificationCenter.default.publisher(for: NSMenu.didBeginTrackingNotification)) {
-      _ in isMenuTracking = true
-    }
-    .onReceive(NotificationCenter.default.publisher(for: NSMenu.didEndTrackingNotification)) {
-      _ in isMenuTracking = false
-    }
-  }
-
-  private var controlsVisible: Bool {
-    !isFullScreen || alwaysShowControls || isAtTopLeftCorner || isMenuTracking
-      || isHoveringControls
+    .windowToolbarFullScreenVisibility(alwaysShowControls ? .visible : .onHover)
   }
 
   private var displayMenu: some View {
@@ -1079,6 +1048,7 @@ private struct RemoteDisplay: View {
       }
     } label: {
       Label("表示画面", systemImage: "display")
+        .labelStyle(.titleAndIcon)
     }
     .fixedSize()
     .focusable(false)
