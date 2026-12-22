@@ -45,15 +45,16 @@ The optional `make install`, `make deploy`, and `make zip` targets also build a 
 ### Use
 
 1. Install and launch the latest macRemote release on both Macs.
-2. Set one Mac to **Main** and the other to **Secondary**.
-3. Use **Explore** on both Macs to find a peer, or select a discovered peer from the Main Mac's list.
-4. Confirm the pairing code shown on both Macs.
+2. On the Mac you want to work from, choose the other Mac in the list (or use **Explore** on both Macs to find it). Every Mac can connect out and accept connections at the same time, so there is no role to set: the Mac that connects becomes **Main** for that session, and the Mac it connects to becomes **Secondary**.
+3. Confirm the pairing code shown on both Macs.
+
+A Mac that is already in a session, as Main or as Secondary, shows as in use and does not accept another connection until that session ends. The video settings apply when the Mac connects out; a Mac that is connected to follows the settings of the Mac that connected. A session always starts on one of the connected Mac's existing screens, so connecting adds no display; choose **Virtual Display** from the display menu to add one for the session.
 
 ### iPhone and iPad
 
-An iPhone and iPad app can act as **Main** over Wi-Fi. On the Secondary Mac, turn on **Allow iPhone and iPad to connect over Wi-Fi**; the Mac then also listens on its LAN connection and advertises itself over Bonjour (`_macremote._tcp`). Open the app on the same network, choose the Mac, and confirm the pairing code on both devices.
+An iPhone and iPad app can act as **Main** over Wi-Fi. On the Mac to control, turn on **Allow iPhone and iPad to connect over Wi-Fi**; the Mac then also listens on its LAN connection and advertises itself over Bonjour (`_macremote._tcp`). Open the app on the same network, choose the Mac, and confirm the pairing code on both devices.
 
-Touch works like a trackpad: drag one finger to move the pointer, tap to click, tap and then drag to drag, tap with two fingers to right-click, drag two fingers to scroll, and pinch to zoom the local view. The keyboard button shows a text field and keys such as ⌘, ⌥, ⌃, esc and the arrows; text, including Japanese input, is typed on the Mac as entered. An iPad trackpad, mouse or hardware keyboard controls the Mac directly. On iPad, the Mac's virtual display follows the window as you resize it, and the menu bar offers the session commands with Control-Command shortcuts (Control-Command-K for the key bar, Control-Command-0 to reset the zoom, Control-Command-D to disconnect); other shortcuts go to the Mac. Text copied on the Mac reaches the iPhone or iPad clipboard; to send the other way, use the paste button next to the text field (the app never reads the clipboard on its own, so iOS does not ask for paste permission).
+Touch works like a trackpad: drag one finger to move the pointer, tap to click, tap and then drag to drag, tap with two fingers to right-click, drag two fingers to scroll, and pinch to zoom the local view. The keyboard button shows a text field and keys such as ⌘, ⌥, ⌃, esc and the arrows; text, including Japanese input, is typed on the Mac as entered. An iPad trackpad, mouse or hardware keyboard controls the Mac directly. On iPad, after you choose the screen that fits the device, the Mac's virtual display follows the window as you resize it, and the menu bar offers the session commands with Control-Command shortcuts (Control-Command-K for the key bar, Control-Command-0 to reset the zoom, Control-Command-D to disconnect); other shortcuts go to the Mac. Text copied on the Mac reaches the iPhone or iPad clipboard; to send the other way, use the paste button next to the text field (the app never reads the clipboard on its own, so iOS does not ask for paste permission).
 
 The app is distributed ad hoc over the air, so it installs only on devices registered with the signing team. `make ota` builds and deploys it, and `make ota-build` only builds it into `build/ota`. Set these in `Config/Local.xcconfig` (write `//` in the URL as `/$()/`, because `//` starts an xcconfig comment):
 
@@ -117,15 +118,16 @@ MR_SECONDARY_HOST = secondary.local
 ### 使い方
 
 1. 2台の Mac に macRemote の最新リリースをインストールして起動します。
-2. 一方を **Main**、もう一方を **Secondary** に設定します。
-3. 両方で **探索** を実行して相手を見つけるか、Main の一覧から相手を選びます。
-4. 両方に表示されるペアリング確認コードを照合して承認します。
+2. 操作する側の Mac で、一覧から相手の Mac を選びます（見つからないときは両方で **探索** を実行します）。どの Mac も「接続する」と「接続を受ける」を同時に行えるので、役割の設定はありません。接続した側がその接続での **Main**、接続された側が **Secondary** になります。
+3. 両方に表示されるペアリング確認コードを照合して承認します。
+
+Main・Secondary のどちらかで接続中の Mac は「接続中」と表示され、その接続が終わるまでほかの接続を受け付けません。映像の設定は、その Mac から接続したときに使います。接続された側は、接続してきた Mac の設定に従います。接続直後は必ず相手の Mac の既存の画面を映すので、接続しただけで画面が増えることはありません。画面を追加したいときは、表示画面のメニューから **仮想ディスプレイ** を選びます。
 
 ### iPhone と iPad
 
-iPhone・iPad 用アプリを Wi-Fi 経由の **Main** として使えます。Secondary の Mac で **iPhone・iPad から Wi-Fi で接続できるようにする** をオンにすると、その Mac は LAN の接続でも待ち受け、Bonjour（`_macremote._tcp`）で自分の存在を知らせます。同じネットワークでアプリを開いて Mac を選び、両方に表示されるペアリング確認コードを照合します。
+iPhone・iPad 用アプリを Wi-Fi 経由の **Main** として使えます。操作したい Mac で **iPhone・iPad から Wi-Fi で接続できるようにする** をオンにすると、その Mac は LAN の接続でも待ち受け、Bonjour（`_macremote._tcp`）で自分の存在を知らせます。同じネットワークでアプリを開いて Mac を選び、両方に表示されるペアリング確認コードを照合します。
 
-タッチ操作はトラックパッドと同じ考え方です。1本指でなぞるとカーソルが動き、タップでクリック、タップしてすぐなぞるとドラッグ、2本指でタップすると右クリック、2本指でなぞるとスクロール、ピンチで手元の表示を拡大・縮小します。キーボードボタンを押すと、入力欄と ⌘・⌥・⌃・esc・矢印などのキーが出ます。日本語を含め、入力した文字はそのまま Mac に入力されます。iPad につないだトラックパッド、マウス、キーボードでは Mac を直接操作できます。iPad ではウィンドウの大きさを変えると Mac の仮想ディスプレイも同じ形に変わり、メニューバーから接続の操作ができます。ショートカットは Control-Command の組み合わせで、Control-Command-K でキーボードバー、Control-Command-0 で拡大を元に戻す、Control-Command-D で切断です。それ以外のショートカットは Mac に送られます。Mac でコピーした文字は iPhone・iPad のクリップボードに入ります。逆向きは入力欄の横のペーストボタンで送ります（アプリが勝手にクリップボードを読まないので、ペーストの許可を求めるダイアログは出ません）。
+タッチ操作はトラックパッドと同じ考え方です。1本指でなぞるとカーソルが動き、タップでクリック、タップしてすぐなぞるとドラッグ、2本指でタップすると右クリック、2本指でなぞるとスクロール、ピンチで手元の表示を拡大・縮小します。キーボードボタンを押すと、入力欄と ⌘・⌥・⌃・esc・矢印などのキーが出ます。日本語を含め、入力した文字はそのまま Mac に入力されます。iPad につないだトラックパッド、マウス、キーボードでは Mac を直接操作できます。iPad では「この端末に合わせた画面」を選ぶと、ウィンドウの大きさを変えたときに Mac の仮想ディスプレイも同じ形に変わり、メニューバーから接続の操作ができます。ショートカットは Control-Command の組み合わせで、Control-Command-K でキーボードバー、Control-Command-0 で拡大を元に戻す、Control-Command-D で切断です。それ以外のショートカットは Mac に送られます。Mac でコピーした文字は iPhone・iPad のクリップボードに入ります。逆向きは入力欄の横のペーストボタンで送ります（アプリが勝手にクリップボードを読まないので、ペーストの許可を求めるダイアログは出ません）。
 
 アプリは ad-hoc 署名で OTA 配布するため、署名に使うチームに登録した端末にだけインストールできます。`make ota` でビルドして配信し、`make ota-build` は `build/ota` にビルドするだけです。`Config/Local.xcconfig` に次を設定します（xcconfig では `//` 以降がコメントになるので、URL の `//` は `/$()/` と書きます）。
 

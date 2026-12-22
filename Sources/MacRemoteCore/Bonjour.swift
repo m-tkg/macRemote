@@ -13,10 +13,12 @@ public struct BonjourPeerRecord: Equatable {
   public let address: String
   /// Whether the Secondary accepts a new display request during a session (v0.4.1 and later).
   public let acceptsDisplayResize: Bool
+  /// Whether the Mac is already in a session with another device (v0.5.0 and later).
+  public let busy: Bool
 
   public init(
     proto: UInt16 = protocolVersion, name: String, key: Data, ready: Bool, address: String,
-    acceptsDisplayResize: Bool = true
+    acceptsDisplayResize: Bool = true, busy: Bool = false
   ) {
     self.proto = proto
     self.name = name
@@ -24,6 +26,7 @@ public struct BonjourPeerRecord: Equatable {
     self.ready = ready
     self.address = address
     self.acceptsDisplayResize = acceptsDisplayResize
+    self.busy = busy
   }
 
   /// TXT entries; the name is shortened so every entry fits in 255 bytes.
@@ -36,6 +39,7 @@ public struct BonjourPeerRecord: Equatable {
       "a": address,
     ]
     if acceptsDisplayResize { entries["f"] = "resize" }
+    if busy { entries["b"] = "1" }
     return entries
   }
 
@@ -63,7 +67,7 @@ public struct BonjourPeerRecord: Equatable {
     let features = Set((entries["f"] ?? "").split(separator: ",").map(String.init))
     self.init(
       proto: proto, name: name, key: key, ready: readyText == "1", address: address,
-      acceptsDisplayResize: features.contains("resize"))
+      acceptsDisplayResize: features.contains("resize"), busy: entries["b"] == "1")
   }
 
   public var versionMatches: Bool { proto == protocolVersion }

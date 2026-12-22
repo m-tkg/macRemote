@@ -139,3 +139,27 @@ final class MobileSupportTests: XCTestCase {
     XCTAssertNil(state.outgoing(String(repeating: "x", count: ClipboardMessage.maximumTextBytes + 1)))
   }
 }
+
+final class SessionAvailabilityTests: XCTestCase {
+  func testBeaconCarriesBusyAndOldBeaconsAreNotBusy() throws {
+    let key = Data(repeating: 7, count: 32)
+    let busy = Beacon(role: "secondary", name: "Mac", key: key, ready: false, busy: true)
+    let decoded = try JSONDecoder().decode(Beacon.self, from: JSONEncoder().encode(busy))
+    XCTAssertTrue(decoded.isBusy)
+    let old = #"{"svc":"macRemote","proto":2,"role":"secondary","name":"Mac","key":"\#(key.base64EncodedString())","ready":true}"#
+    let oldBeacon = try JSONDecoder().decode(Beacon.self, from: Data(old.utf8))
+    XCTAssertFalse(oldBeacon.isBusy)
+    XCTAssertNil(oldBeacon.busy)
+  }
+
+  func testBonjourRecordCarriesBusy() throws {
+    let key = Data(repeating: 3, count: 32)
+    let record = BonjourPeerRecord(
+      name: "Mac", key: key, ready: false, address: "192.0.2.10", busy: true)
+    XCTAssertEqual(record.txtEntries["b"], "1")
+    XCTAssertTrue(try BonjourPeerRecord(txtEntries: record.txtEntries).busy)
+    var idle = record.txtEntries
+    idle.removeValue(forKey: "b")
+    XCTAssertFalse(try BonjourPeerRecord(txtEntries: idle).busy)
+  }
+}

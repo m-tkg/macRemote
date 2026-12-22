@@ -115,10 +115,11 @@ public enum DisplayPreference: Equatable {
 }
 
 public enum DisplaySelectionResolver {
+  /// The display a new session starts on. It is always an existing screen, so connecting never
+  /// adds a display to the Secondary; the virtual display is used only when chosen during a session.
   public static func initial(
     from list: DisplayList, previous: DisplayPreference?
   ) -> DisplaySelection {
-    if case .virtual? = previous { return .virtual }
     if case .physical(let name, let width, let height)? = previous,
       let display = list.displays.first(where: {
         $0.name == name && $0.pixelWidth == width && $0.pixelHeight == height

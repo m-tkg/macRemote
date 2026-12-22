@@ -2670,6 +2670,210 @@
         }
       }
     },
+    "待ち受けの準備中": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Preparing to accept connections"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "待ち受けの準備中"
+          }
+        }
+      }
+    },
+    "ほかの機器から操作されるとき": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "When other devices control this Mac"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ほかの機器から操作されるとき"
+          }
+        }
+      }
+    },
+    "ほかの機器が接続しようとしています": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Another device is connecting"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ほかの機器が接続しようとしています"
+          }
+        }
+      }
+    },
+    "ほかの Mac から接続されているため接続できません": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Can't connect while another Mac is connected to this Mac"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ほかの Mac から接続されているため接続できません"
+          }
+        }
+      }
+    },
+    "この Mac からほかの Mac に接続したときに使います。接続された側は、接続してきた Mac の設定に従います": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Used when this Mac connects to another Mac. The Mac being connected to follows the settings of the Mac that connected."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この Mac からほかの Mac に接続したときに使います。接続された側は、接続してきた Mac の設定に従います"
+          }
+        }
+      }
+    },
+    "接続したい Mac で MacRemote を起動してください。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open MacRemote on the Mac you want to connect to."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "接続したい Mac で MacRemote を起動してください。"
+          }
+        }
+      }
+    },
+    "ほかの機器からの接続: %@": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connections from other devices: %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ほかの機器からの接続: %@"
+          }
+        }
+      }
+    },
+    "%@ から操作されています": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Being controlled by %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ から操作されています"
+          }
+        }
+      }
+    },
+    "%@ • ほかの機器と接続中": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ • In use by another device"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ • ほかの機器と接続中"
+          }
+        }
+      }
+    },
+    "%@ • 相手の Mac で画面収録の許可が必要です": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ • Screen recording permission is needed on that Mac"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ • 相手の Mac で画面収録の許可が必要です"
+          }
+        }
+      }
+    },
+    "%@ — 接続中のため利用不可": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ — In use"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ — 接続中のため利用不可"
+          }
+        }
+      }
+    },
+    "接続先を検索中（%@）": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Searching for peers (%@)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "接続先を検索中（%@）"
+          }
+        }
+      }
+    },
     "iPhone・iPad から Wi-Fi で接続できるようにする": {
       "extractionState": "manual",
       "localizations": {

@@ -17,7 +17,10 @@ struct DiscoveredPeer: Identifiable, Equatable {
   let key: Data
   let ready: Bool
   let proto: UInt16
+  /// The peer is already in a session with another device.
+  var busy = false
   var versionMatches: Bool { proto == protocolVersion }
+  var canConnect: Bool { ready && !busy && versionMatches }
 
   var id: String { "\(key.base64EncodedString())-\(interfaceName)-\(address)" }
 }
@@ -266,7 +269,7 @@ extension BeaconListener: SessionBeaconListener {}
 
 final class RemoteSessionModel: ObservableObject {
   @Published private(set) var settings = SessionSettings(
-    role: .main, interfaceName: NetworkInterfaceSelection.automaticName,
+    interfaceName: NetworkInterfaceSelection.automaticName,
     compression: .automatic, maximumInFlight: 3,
     clipboardSharingEnabled: true)
   @Published private(set) var peers: [DiscoveredPeer] = []
@@ -276,6 +279,10 @@ final class RemoteSessionModel: ObservableObject {
   @Published private(set) var status = L10n.string("停止中")
   @Published private(set) var connected = false
   @Published private(set) var connecting = false
+  /// This Mac's role in the current or starting session; nil while idle.
+  @Published private(set) var sessionRole: DeviceRole?
+  /// What the listener for incoming connections is doing; `status` covers the outgoing side.
+  @Published private(set) var acceptStatus = ""
   @Published private(set) var receiveMegabitsPerSecond = 0.0
   @Published private(set) var inputLatencyMedianText = "—"
   @Published private(set) var inputLatencyP95Text = "—"
@@ -361,6 +368,8 @@ final class RemoteSessionModel: ObservableObject {
   private var approvalResult = false
   private var approvalID: UUID?
   private var secondaryClaimID: UUID?
+  /// Guarded by `stateLock`; one session at a time, in either role.
+  private var activeSessionRole: DeviceRole?
   private var permissionSnapshot = false
   private var inputPostingPermissionSnapshot = false
   private var interfaceModeGeneration: UInt64 = 0
@@ -537,8 +546,8 @@ final class RemoteSessionModel: ObservableObject {
     wasExploring ? interfaceName : nil
   }
 
+  /// Called once a Secondary session is connected.
   func adoptSecondaryConnectionInterface(_ interfaceName: String) {
-    guard settings.role == .secondary else { return }
     let wasExploring = explorationLock.withLock { _ in explorationState.cancel() != nil }
     if let selectedInterface = Self.interfaceSelectionAfterSecondaryConnection(
       wasExploring: wasExploring, interfaceName: interfaceName)
@@ -683,7 +692,7 @@ final class RemoteSessionModel: ObservableObject {
       return
     }
     screenPermissionGranted = false
-    let hasInputPostingPermission = settings.role == .main || inputPostingPermissionCheck()
+    let hasInputPostingPermission = inputPostingPermissionCheck()
     setInputPostingPermissionSnapshot(hasInputPostingPermission)
     inputPostingPermissionGranted = hasInputPostingPermission
     setPermissionSnapshot(false)
@@ -701,8 +710,9 @@ final class RemoteSessionModel: ObservableObject {
       self.beaconModeWakeSemaphore = beaconModeWakeSemaphore
       return (run, stopSemaphore, discoveryModeWakeSemaphore, acceptModeWakeSemaphore, beaconModeWakeSemaphore)
     }
-    status = L10n.string(settings.role == .main ? "Secondaryを検索中" : "Secondary待機中")
-    if settings.role == .secondary { scheduleInputPostingPermissionRefresh(run: run) }
+    status = L10n.string("接続先を検索中")
+    acceptStatus = L10n.string("待ち受けの準備中")
+    scheduleInputPostingPermissionRefresh(run: run)
 
     bootstrapQueue.async { [weak self] in
       guard let self else { return }
@@ -726,12 +736,10 @@ final class RemoteSessionModel: ObservableObject {
         self.startDiscovery(
           run: run, identity: identity, settings: settings, stopSemaphore: stopSemaphore,
           modeWakeSemaphore: discoveryModeWakeSemaphore)
-        if settings.role == .secondary {
-          self.startSecondary(
-            run: run, identity: identity, settings: settings, stopSemaphore: stopSemaphore,
-            acceptModeWakeSemaphore: acceptModeWakeSemaphore,
-            beaconModeWakeSemaphore: beaconModeWakeSemaphore)
-        }
+        self.startSecondary(
+          run: run, identity: identity, settings: settings, stopSemaphore: stopSemaphore,
+          acceptModeWakeSemaphore: acceptModeWakeSemaphore,
+          beaconModeWakeSemaphore: beaconModeWakeSemaphore)
       } catch {
         self.stateLock.withLock { _ in
           self.keychainReady = false
@@ -774,7 +782,9 @@ final class RemoteSessionModel: ObservableObject {
       intentionalSockets.removeAll()
       let sender = captureSender
       let connection = recordConnection
-      let wasMain = settings.role == .main
+      let wasMain = activeSessionRole == .main
+      activeSessionRole = nil
+      secondaryClaimID = nil
       let display = virtualDisplay
       let cancelCaptureWait = captureWaitCancellation
       let stopSemaphore = beaconStopSemaphore
@@ -840,6 +850,8 @@ final class RemoteSessionModel: ObservableObject {
     peerLock.withLock { _ in
       peerNames.removeAll()
     }
+    sessionRole = nil
+    acceptStatus = ""
     status = L10n.string("停止中")
   }
 
@@ -914,7 +926,7 @@ final class RemoteSessionModel: ObservableObject {
       DispatchQueue.main.async { [weak self] in self?.scheduleInputPostingPermissionRefresh(run: run) }
       return
     }
-    guard isRunActive(run), settings.role == .secondary, !hasInputPostingPermission,
+    guard isRunActive(run), !hasInputPostingPermission,
       inputPostingPermissionTimer == nil
     else { return }
     let timer = DispatchSource.makeTimerSource(queue: .main)
@@ -922,7 +934,7 @@ final class RemoteSessionModel: ObservableObject {
     timer.setEventHandler { [weak self] in
       guard let self else { return }
       guard self.inputPostingPermissionTimer === timer else { return }
-      guard self.isRunActive(run), self.settings.role == .secondary else {
+      guard self.isRunActive(run) else {
         self.stopInputPostingPermissionRefresh()
         return
       }
@@ -940,7 +952,7 @@ final class RemoteSessionModel: ObservableObject {
         if self.status == L10n.string("キーとマウスの操作を許可済み")
           || self.status == L10n.string("システム設定でキーとマウスの操作を許可してください") {
           self.status = self.connected ? L10n.format("接続中: %@", self.remoteName)
-            : L10n.string("Secondary待機中")
+            : L10n.string("接続先を検索中")
         }
         self.stopInputPostingPermissionRefresh()
       }
@@ -950,7 +962,7 @@ final class RemoteSessionModel: ObservableObject {
   }
 
   func sendInputEvent(_ event: InputEvent) {
-    guard settings.role == .main, connected, !displayTransitioning else { return }
+    guard sessionRole == .main, connected, !displayTransitioning else { return }
     let (connection, run) = stateLock.withLock { _ in
       (recordConnection, activeRun)
     }
@@ -999,7 +1011,7 @@ final class RemoteSessionModel: ObservableObject {
       audioSharingSnapshot = enabled
     }
     audioPlayer.setEnabled(enabled)
-    guard settings.role == .main, connected else { return }
+    guard sessionRole == .main, connected else { return }
     let (connection, run) = currentConnection()
     guard let connection else { return }
     sendQueue.async { [weak self] in
@@ -1013,7 +1025,7 @@ final class RemoteSessionModel: ObservableObject {
   }
 
   func toggleFullScreen() {
-    guard settings.role == .main,
+    guard sessionRole != .secondary,
       let window = (NSApp.delegate as? MacRemoteAppDelegate)?.mainWindow
     else { return }
     guard connected || window.styleMask.contains(.fullScreen) else { return }
@@ -1198,7 +1210,7 @@ final class RemoteSessionModel: ObservableObject {
   }
 
   func selectDisplay(_ selection: DisplaySelection) {
-    guard settings.role == .main, connected,
+    guard sessionRole == .main, connected,
       let list = try? DisplayList(displays: availableDisplays)
     else { return }
     let valid = DisplaySelectionResolver.valid(selection, in: list)
@@ -1240,12 +1252,13 @@ final class RemoteSessionModel: ObservableObject {
       }
       return
     }
-    guard settings.role == .main else { return }
+    // Kept for the next session as Main; a Secondary session follows the Main's settings.
     var updated = settings
     updated.compression = requested
     updated.hevcBitrateMbps = [0, 20, 50, 100].contains(bitRateMbps) ? bitRateMbps : 0
     if let maximumInFlight { updated.maximumInFlight = min(3, max(1, maximumInFlight)) }
     settings = updated
+    guard sessionRole == .main else { return }
     let videoSettings = currentVideoSettings()
     if connected, let interfaceName = connectedInterfaceName {
       let modeName = videoSettings.compression == .hevc ? "HEVC"
@@ -1285,7 +1298,7 @@ final class RemoteSessionModel: ObservableObject {
 
   private func previousDisplayPreference() -> DisplayPreference? {
     let defaults = UserDefaults.standard
-    if defaults.bool(forKey: "lastDisplayVirtual") { return .virtual }
+    // The last physical screen is kept even after the virtual display was chosen.
     guard let name = defaults.string(forKey: "lastDisplayName"),
       let width = defaults.object(forKey: "lastDisplayWidth") as? UInt32,
       let height = defaults.object(forKey: "lastDisplayHeight") as? UInt32
@@ -1301,8 +1314,7 @@ final class RemoteSessionModel: ObservableObject {
     let (isKeychainReady, attemptGeneration) = stateLock.withLock { _ in
       (keychainReady, connectGeneration)
     }
-    guard settings.role == .main, isKeychainReady, !connecting, !connected,
-      peer.ready, peer.versionMatches else { return }
+    guard isKeychainReady, !connecting, !connected, peer.canConnect else { return }
     if isExploring {
       finishExploration(selectedInterfaceName: peer.interfaceName, message: nil)
     }
@@ -1324,6 +1336,10 @@ final class RemoteSessionModel: ObservableObject {
     } else {
       interface = LinkInterface(
         name: peer.interfaceName.isEmpty ? currentSettings.interfaceName : peer.interfaceName)
+    }
+    guard claimMainSession() else {
+      status = L10n.string("ほかの Mac から接続されているため接続できません")
+      return
     }
     resetInputQueue()
     stopClipboardPolling()
@@ -1347,6 +1363,7 @@ final class RemoteSessionModel: ObservableObject {
       connectedInterfaceName = nil
       connectedInterfaceKind = nil
       connecting = false
+      releaseMainSession()
       status = L10n.format("画面サイズを取得できませんでした: %@", error.localizedDescription)
       displayTransitioning = false
       return
@@ -1520,7 +1537,7 @@ final class RemoteSessionModel: ObservableObject {
     guard beacon.role == "secondary", let key = Data(base64Encoded: beacon.key) else { return nil }
     return DiscoveredPeer(
       name: beacon.name, address: address, interfaceName: interfaceName,
-      key: key, ready: beacon.ready, proto: beacon.proto)
+      key: key, ready: beacon.ready, proto: beacon.proto, busy: beacon.isBusy)
   }
   private static func interfaceErrorMessage(_ configuredName: String, error: Error) -> String {
     configuredName.lowercased() == NetworkInterfaceSelection.automaticName
@@ -1547,7 +1564,7 @@ final class RemoteSessionModel: ObservableObject {
       interface.kind.map { "\(interface.name) — \($0.title)" } ?? interface.name
     }.joined(separator: ", ")
     if sorted.contains(where: { $0.kind?.isLAN == true }) {
-      return L10n.format("%@で待ち受け中。圧縮方式は Main の設定に従います", label)
+      return L10n.format("%@で待ち受け中", label)
     }
     guard showUSBWarning, !sorted.contains(where: { $0.name == "bridge0" }) else {
       return L10n.format("%@で待ち受け中", label)
@@ -1665,12 +1682,12 @@ final class RemoteSessionModel: ObservableObject {
               if interfaces.isEmpty {
                 self.publishStatusUnlessConnected(
                   Self.noInterfaceMessage(mode.configuredName), run: run)
-              } else if settings.role == .main {
+              } else {
                 let interfaceLabels = interfaces.map { interface in
                   interface.kind.map { "\(interface.name) — \($0.title)" } ?? interface.name
                 }
                 self.publishStatusUnlessConnected(
-                  L10n.format("Secondaryを検索中（%@）", interfaceLabels.joined(separator: ", ")),
+                  L10n.format("接続先を検索中（%@）", interfaceLabels.joined(separator: ", ")),
                   run: run)
               }
             }
@@ -1690,7 +1707,7 @@ final class RemoteSessionModel: ObservableObject {
           continue
         }
         do {
-          if settings.role == .main, self.interfaceModeSnapshot().exploring,
+          if self.interfaceModeSnapshot().exploring,
             ProcessInfo.processInfo.systemUptime >= nextMainBeaconBroadcast
           {
             nextMainBeaconBroadcast = ProcessInfo.processInfo.systemUptime + 1
@@ -1705,13 +1722,11 @@ final class RemoteSessionModel: ObservableObject {
           }
           if let (beacon, address, interfaceName) = try listener?.receiveNextWithInterface(timeout: 0.5),
             self.isRunActive(run) {
-            guard let key = Data(base64Encoded: beacon.key), beacon.role != settings.role.rawValue
-            else { continue }
+            guard let key = Data(base64Encoded: beacon.key) else { continue }
             self.peerLock.withLock { _ in
               self.peerNames[key] = beacon.name
             }
-            if settings.role == .main,
-              let peer = Self.discoveredSecondary(
+            if let peer = Self.discoveredSecondary(
                 from: beacon, address: address, interfaceName: interfaceName)
             {
               observations["\(beacon.key):\(interfaceName)"] = PeerObservation(
@@ -1831,7 +1846,7 @@ final class RemoteSessionModel: ObservableObject {
               let message = failures.isEmpty
                 ? Self.noInterfaceMessage(mode.configuredName)
                 : L10n.format("待ち受けエラー: %@", failures)
-              self.publishStatusUnlessConnected(message, run: run)
+              self.publishAcceptStatus(message, run: run)
               _ = acceptModeWakeSemaphore.wait(timeout: .now() + 0.5)
               continue
             }
@@ -1839,7 +1854,7 @@ final class RemoteSessionModel: ObservableObject {
               openedInterfaces,
               showUSBWarning: mode.configuredName.lowercased()
                 == NetworkInterfaceSelection.automaticName)
-            self.publishStatusUnlessConnected(
+            self.publishAcceptStatus(
               failures.isEmpty ? waitingStatus
                 : L10n.format("%@。待ち受けエラー: %@", waitingStatus, failures),
               run: run)
@@ -1853,7 +1868,7 @@ final class RemoteSessionModel: ObservableObject {
             self.stateLock.withLock { _ in
               if self.activeRun == run { self.tcpListeners = [] }
             }
-            self.publishStatusUnlessConnected(
+            self.publishAcceptStatus(
               Self.interfaceErrorMessage(mode.configuredName, error: error), run: run)
             _ = acceptModeWakeSemaphore.wait(timeout: .now() + 0.5)
             continue
@@ -1889,7 +1904,7 @@ final class RemoteSessionModel: ObservableObject {
             }
           } catch {
             guard self.isRunActive(run) else { return }
-            self.publishStatusUnlessConnected(
+            self.publishAcceptStatus(
               L10n.format("接続待機中 (%@): %@", interfaceName, error.localizedDescription), run: run)
             listener.close()
             listeners.removeValue(forKey: interfaceName)
@@ -1932,9 +1947,10 @@ final class RemoteSessionModel: ObservableObject {
     for (interface, address) in interfaces where interface.index != 0 {
       let advertiser = advertisers[interface.name] ?? BonjourAdvertiser()
       advertisers[interface.name] = advertiser
+      let busy = isInSession
       let record = BonjourPeerRecord(
         name: String(Self.deviceName.prefix(64)), key: identity.publicKey,
-        ready: hasScreenPermission, address: address)
+        ready: hasScreenPermission && !busy, address: address, busy: busy)
       do {
         try advertiser.publish(
           serviceName: String(Self.deviceName.prefix(63)), interfaceIndex: interface.index,
@@ -2017,7 +2033,11 @@ final class RemoteSessionModel: ObservableObject {
       sessionSettings.hevcBitrateMbps = Int(setup.videoSettings.bitRateMbps)
       sessionSettings.maximumInFlight = Int(setup.videoSettings.maximumInFlight)
       sessionSettings.audioSharingEnabled = setup.audioEnabled
-      let requestedSelection = setup.selection
+      // A session starts on an existing screen even when an older Main asks for the virtual
+      // display: adding and removing displays can stall WindowServer. The virtual display is made
+      // only when the Main picks it during the session.
+      let requestedSelection = setup.selection == .virtual
+        ? DisplaySelectionResolver.initial(from: initialList, previous: nil) : setup.selection
       selectionAccepted = true
       var selection = DisplaySelectionResolver.valid(requestedSelection, in: initialList)
       var requestedDisplay: SCDisplay?
@@ -2173,17 +2193,67 @@ final class RemoteSessionModel: ObservableObject {
       })
   }
 
+  /// Takes the single session slot for an incoming connection; fails while this Mac is
+  /// already Main or Secondary in another session.
   private func claimSecondaryConnection(_ id: UUID, run: Int) -> Bool {
-    stateLock.withLock { _ in
-      guard isActive, activeRun == run, secondaryClaimID == nil else { return false }
+    let claimed = stateLock.withLock { _ in
+      guard isActive, activeRun == run, secondaryClaimID == nil, activeSessionRole == nil
+      else { return false }
       secondaryClaimID = id
+      activeSessionRole = .secondary
       return true
     }
+    if claimed { publishSessionRole() }
+    return claimed
   }
 
   private func releaseSecondaryClaim(_ id: UUID) {
+    let released = stateLock.withLock { _ in
+      guard secondaryClaimID == id else { return false }
+      secondaryClaimID = nil
+      if activeSessionRole == .secondary { activeSessionRole = nil }
+      return true
+    }
+    if released { publishSessionRole() }
+  }
+
+  /// Takes the session slot for an outgoing connection. Main thread only.
+  private func claimMainSession() -> Bool {
+    let claimed = stateLock.withLock { _ in
+      // A leftover Main claim is stale here: the caller checked it is not connecting or connected.
+      guard secondaryClaimID == nil, activeSessionRole != .secondary else { return false }
+      activeSessionRole = .main
+      return true
+    }
+    sessionRole = sessionRoleSnapshot
+    return claimed
+  }
+
+  /// Main thread only.
+  private func releaseMainSession() {
     stateLock.withLock { _ in
-      if secondaryClaimID == id { secondaryClaimID = nil }
+      if activeSessionRole == .main { activeSessionRole = nil }
+    }
+    sessionRole = sessionRoleSnapshot
+  }
+
+  var sessionRoleSnapshot: DeviceRole? {
+    stateLock.withLock { _ in activeSessionRole }
+  }
+
+  private var isInSession: Bool { sessionRoleSnapshot != nil }
+
+  private func publishSessionRole() {
+    DispatchQueue.main.async { [weak self] in
+      guard let self else { return }
+      self.sessionRole = self.sessionRoleSnapshot
+    }
+  }
+
+  private func publishAcceptStatus(_ value: String, run: Int) {
+    DispatchQueue.main.async { [weak self] in
+      guard let self, self.isRunActive(run) else { return }
+      self.acceptStatus = value
     }
   }
 
@@ -2209,27 +2279,28 @@ final class RemoteSessionModel: ObservableObject {
           // With no cable, a Secondary open to iPhone and iPad still listens on the LAN; the
           // accept loop reports that instead.
           if !settings.mobileAccessEnabled {
-            publishStatusUnlessConnected(
+            publishAcceptStatus(
               Self.interfaceErrorMessage(mode.configuredName, error: error), run: run)
           }
         }
       }
       if !interfaces.isEmpty {
         do {
+        let busy = isInSession
         let beacon = Beacon(
           role: "secondary", name: Self.deviceName, key: identity.publicKey,
-          ready: hasScreenPermission)
+          ready: hasScreenPermission && !busy, busy: busy)
         let data = try JSONEncoder().encode(beacon)
         for interface in interfaces {
           do {
             try beaconBroadcaster(data, interface, beaconPort, beaconDestinationAddress)
           } catch {
-            publishStatusUnlessConnected(
+            publishAcceptStatus(
               L10n.format("ビーコン送信エラー (%@): %@", interface.name, error.localizedDescription), run: run)
           }
         }
         } catch {
-          publishStatusUnlessConnected(
+          publishAcceptStatus(
             L10n.format("ビーコンを作成できませんでした: %@", error.localizedDescription), run: run)
         }
       }
@@ -2297,7 +2368,7 @@ final class RemoteSessionModel: ObservableObject {
         case .frameAck(let frame):
           captureState.acknowledge(frame)
           case .setCompression(let compression, let bitRateMbps, let maximumInFlight):
-            guard settings.role == .secondary, compression != .automatic else {
+            guard compression != .automatic else {
               throw RemoteError.invalidRecord
             }
             captureState.setCompression(compression, bitRateMbps: Int(bitRateMbps),
@@ -2332,7 +2403,6 @@ final class RemoteSessionModel: ObservableObject {
           case .requestKeyframe:
             captureState.senderSnapshot().requestKeyframe()
           case .setAudioEnabled(let enabled):
-            guard settings.role == .secondary else { throw RemoteError.invalidRecord }
             if enabled {
               startSecondaryAudio(connection: connection, run: run)
             } else {
@@ -3356,7 +3426,8 @@ final class RemoteSessionModel: ObservableObject {
       self.connected = true
       self.remoteName = name
       self.explorationMessage = nil
-      if self.settings.role == .main, let interfaceName {
+      self.sessionRole = self.sessionRoleSnapshot
+      if self.sessionRole == .main, let interfaceName {
         self.connectedInterfaceName = interfaceName
       }
       if let interfaceName {
@@ -3376,19 +3447,20 @@ final class RemoteSessionModel: ObservableObject {
         } else {
           self.status = L10n.format("接続中（%@）", label)
         }
-        if self.settings.role == .secondary {
+        if self.sessionRole == .secondary {
           self.adoptSecondaryConnectionInterface(interfaceName)
         }
       } else {
         self.status = L10n.string("接続中")
       }
-      if self.settings.role == .secondary {
+      if self.sessionRole == .secondary {
         self.status = L10n.string("接続中。映像の設定: Main に従う")
       }
     }
   }
 
   func returnToPeerList(error: Error?, userInitiated: Bool) {
+    releaseMainSession()
     connected = false
     connecting = false
     connectedInterfaceName = nil
@@ -3437,8 +3509,7 @@ final class RemoteSessionModel: ObservableObject {
         if isCurrentSocket { self.captureSender = nil }
         let display: VirtualDisplay?
         if isCurrentSocket, self.virtualDisplayRun == run,
-          self.settings.role != .secondary || intentional
-            || Self.isPeerRequestedDisconnect(error)
+          intentional || Self.isPeerRequestedDisconnect(error)
         {
           display = self.virtualDisplay
           self.virtualDisplay = nil
@@ -3451,7 +3522,11 @@ final class RemoteSessionModel: ObservableObject {
         }
         return (intentional, sender, display)
       }
-      guard let (intentional, sender, display) = closed else { return }
+      guard let (intentional, sender, display) = closed else {
+        // Keep a failed or superseded Main attempt from blocking incoming connections.
+        if !self.connected && !self.connecting { self.releaseMainSession() }
+        return
+      }
       self.stopClipboardPolling()
       sender?.stop()
       self.audioPlayer.stop()

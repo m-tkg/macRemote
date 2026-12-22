@@ -655,7 +655,7 @@ final class CoreTests: MemoryStoreTestCase {
         from: list, previous: .physical(name: "Office", pixelWidth: 1920, pixelHeight: 1080)),
       .physical(displayID: 20))
     XCTAssertEqual(
-      DisplaySelectionResolver.initial(from: list, previous: .virtual), .virtual)
+      DisplaySelectionResolver.initial(from: list, previous: .virtual), .physical(displayID: 10))
     XCTAssertEqual(
       DisplaySelectionResolver.valid(.physical(displayID: 99), in: list), .physical(displayID: 10))
   }

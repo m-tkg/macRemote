@@ -397,13 +397,13 @@ final class MobileSession: ObservableObject {
 
   private static func message(for error: Error) -> String {
     if (error as? RemoteError) == .peerRequestedDisconnect {
-      return "Secondary が接続を終了しました"
+      return "Mac が接続を終了しました"
     }
     if (error as? RemoteError) == .authenticationFailed {
       return "ペアリングが承認されませんでした"
     }
     if (error as? RemoteError) == .versionMismatch {
-      return "Secondary の macRemote とバージョンが合いません"
+      return "Mac の macRemote とバージョンが合いません"
     }
     return "接続が切れました: \(error.localizedDescription)"
   }
@@ -508,7 +508,7 @@ final class MobileSession: ObservableObject {
           receivedInitialList = true
           let current = DispatchQueue.main.sync { self.selectedDisplay }
           let decision = DisplayNegotiation.decision(
-            list: list, previous: Self.savedPreference() ?? .virtual, current: current,
+            list: list, previous: Self.savedPreference(), current: current,
             isInitial: isInitial)
           DispatchQueue.main.async { [weak self] in
             guard let self, self.isCurrent(generation) else { return }
@@ -596,9 +596,9 @@ final class MobileSession: ObservableObject {
       "キーとマウスの操作の許可が有効です", "画面一覧の取得に失敗しました",
       "仮想ディスプレイを作成できないためメイン画面に切り替えます",
       "選択した画面が見つからないためメイン画面に切り替えました":
-      "Secondary: \(key)"
+      "Mac: \(key)"
     default:
-      "Secondary から通知を受信しました"
+      "Mac から通知を受信しました"
     }
   }
 
@@ -640,8 +640,7 @@ final class MobileSession: ObservableObject {
 
   private static func savedPreference() -> DisplayPreference? {
     let defaults = UserDefaults.standard
-    guard defaults.object(forKey: "lastDisplayVirtual") != nil else { return nil }
-    if defaults.bool(forKey: "lastDisplayVirtual") { return .virtual }
+    // The last physical screen is kept even after the virtual display was chosen.
     guard let name = defaults.string(forKey: "lastDisplayName"),
       let width = UInt32(exactly: defaults.integer(forKey: "lastDisplayWidth")),
       let height = UInt32(exactly: defaults.integer(forKey: "lastDisplayHeight"))

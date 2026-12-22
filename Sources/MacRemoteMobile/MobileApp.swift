@@ -108,7 +108,7 @@ struct ContentView: View {
       Button("一致する") { session.resolveApproval(true) }
       Button("キャンセル", role: .cancel) { session.resolveApproval(false) }
     } message: {
-      Text("Secondary の Mac に表示されたコードと同じか確認してください。\n\n\(session.approvalSAS ?? "")")
+      Text("接続先の Mac に表示されたコードと同じか確認してください。\n\n\(session.approvalSAS ?? "")")
     }
   }
 }
@@ -126,7 +126,7 @@ private struct PeerListView: View {
           if session.peers.isEmpty {
             HStack(spacing: 12) {
               ProgressView()
-              Text("Secondary の Mac を探しています")
+              Text("Mac を探しています")
                 .foregroundStyle(.secondary)
             }
           }
@@ -141,8 +141,11 @@ private struct PeerListView: View {
                   if !peer.record.versionMatches {
                     Text("macRemote のバージョンが合いません").font(.caption)
                       .foregroundStyle(.secondary)
+                  } else if peer.record.busy {
+                    Text("ほかの機器と接続中です").font(.caption)
+                      .foregroundStyle(.secondary)
                   } else if !peer.record.ready {
-                    Text("Secondary で画面収録の許可が必要です").font(.caption)
+                    Text("この Mac で画面収録の許可が必要です").font(.caption)
                       .foregroundStyle(.secondary)
                   }
                 }
@@ -153,7 +156,7 @@ private struct PeerListView: View {
         } header: {
           Text("接続先")
         } footer: {
-          Text("Secondary の Mac で macRemote を開き、設定の「iPhone・iPad から Wi-Fi で接続できるようにする」をオンにしてください。")
+          Text("操作したい Mac で macRemote を開き、設定の「iPhone・iPad から Wi-Fi で接続できるようにする」をオンにしてください。")
         }
         Section {
           Toggle("音声を再生", isOn: $session.audioEnabled)

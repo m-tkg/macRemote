@@ -212,7 +212,7 @@ final class RemoteSessionModelTests: MemoryStoreTestCase {
       interfaceResolver: { _ in [] }, interfaceCandidateResolver: { [] },
       allowsTestSessions: true)
     model.start(settings: SessionSettings(
-      role: .secondary, interfaceName: "auto", compression: .none,
+      interfaceName: "auto", compression: .none,
       maximumInFlight: 1, clipboardSharingEnabled: false))
     model.adoptSecondaryConnectionInterface("en8")
     XCTAssertEqual(model.settings.interfaceName, "auto")
@@ -283,7 +283,7 @@ final class RemoteSessionModelTests: MemoryStoreTestCase {
       if status.contains("lo0") { ready.fulfill() }
     }
     model.start(settings: SessionSettings(
-      role: .main, interfaceName: "lo0", compression: .none,
+      interfaceName: "lo0", compression: .none,
       maximumInFlight: 1, clipboardSharingEnabled: false))
     wait(for: [ready], timeout: 5)
 
@@ -385,7 +385,7 @@ final class RemoteSessionModelTests: MemoryStoreTestCase {
     }
 
     model.start(settings: SessionSettings(
-      role: .secondary, interfaceName: "en8", compression: .none,
+      interfaceName: "en8", compression: .none,
       maximumInFlight: 1, clipboardSharingEnabled: false))
     model.startExploration()
     wait(for: [allListeners], timeout: 5)
@@ -445,7 +445,7 @@ final class RemoteSessionModelTests: MemoryStoreTestCase {
       try? IdentityStoreProvider.current.delete(service: peerService)
     }
     model.start(settings: SessionSettings(
-      role: .secondary, interfaceName: "auto", compression: .none,
+      interfaceName: "auto", compression: .none,
       maximumInFlight: 1, clipboardSharingEnabled: false))
     wait(for: [initialBeacon, initialTCP], timeout: 5)
     XCTAssertEqual(model.activeInterfaceCandidatesSnapshot().first?.preferredIPv4Address,
@@ -490,7 +490,7 @@ final class RemoteSessionModelTests: MemoryStoreTestCase {
       try? IdentityStoreProvider.current.delete(service: peerService)
     }
     model.start(settings: SessionSettings(
-      role: .main, interfaceName: "auto", compression: .none,
+      interfaceName: "auto", compression: .none,
       maximumInFlight: 1, clipboardSharingEnabled: false))
     model.startExploration()
     let bothPeersVisible = expectation(description: "same peer observed on both interfaces")
@@ -577,7 +577,7 @@ final class RemoteSessionModelTests: MemoryStoreTestCase {
       identityStore: IdentityStoreProvider.current, allowsTestSessions: true)
     defer { model.stop() }
     model.start(settings: SessionSettings(
-      role: .secondary, interfaceName: "auto", compression: .none,
+      interfaceName: "auto", compression: .none,
       maximumInFlight: 1, clipboardSharingEnabled: false))
     wait(for: [initialBroadcast], timeout: 5)
     lock.lock(); phase = 1; lock.unlock()
@@ -653,7 +653,7 @@ final class RemoteSessionModelTests: MemoryStoreTestCase {
     let started = expectation(description: "exploration interface listener started")
     let statusToken = model.$status.sink { if $0.contains("en0") { started.fulfill() } }
     model.start(settings: SessionSettings(
-      role: .main, interfaceName: "auto", compression: .none,
+      interfaceName: "auto", compression: .none,
       maximumInFlight: 1, clipboardSharingEnabled: false))
     model.startExploration()
     wait(for: [started], timeout: 5)
@@ -697,7 +697,7 @@ final class RemoteSessionModelTests: MemoryStoreTestCase {
     let ready = expectation(description: "main session ready")
     let statusToken = model.$status.sink { if $0.contains("lo0") { ready.fulfill() } }
     model.start(settings: SessionSettings(
-      role: .main, interfaceName: "lo0", compression: .none,
+      interfaceName: "lo0", compression: .none,
       maximumInFlight: 1, clipboardSharingEnabled: false))
     wait(for: [ready], timeout: 5)
     model.startExploration()
@@ -743,7 +743,7 @@ final class RemoteSessionModelTests: MemoryStoreTestCase {
       try? IdentityStoreProvider.current.delete(service: peerService)
     }
     model.start(settings: SessionSettings(
-      role: .secondary, interfaceName: "auto", compression: .none,
+      interfaceName: "auto", compression: .none,
       maximumInFlight: 1, clipboardSharingEnabled: false))
     model.startExploration()
     wait(for: [created], timeout: 5)
@@ -774,7 +774,7 @@ final class RemoteSessionModelTests: MemoryStoreTestCase {
       }, identityStore: IdentityStoreProvider.current, allowsTestSessions: true)
     defer { model.stop() }
     model.start(settings: SessionSettings(
-      role: .secondary, interfaceName: "en8", compression: .none,
+      interfaceName: "en8", compression: .none,
       maximumInFlight: 1, clipboardSharingEnabled: false))
     wait(for: [firstAccept], timeout: 5)
     Thread.sleep(forTimeInterval: 1.2)
@@ -831,7 +831,7 @@ final class RemoteSessionModelTests: MemoryStoreTestCase {
       .filter { $0 }
       .sink { _ in becameAllowed.fulfill() }
     model.start(settings: SessionSettings(
-      role: .secondary, interfaceName: "auto", compression: .none,
+      interfaceName: "auto", compression: .none,
       maximumInFlight: 1, clipboardSharingEnabled: false))
     DispatchQueue.global().asyncAfter(deadline: .now() + 0.2) {
       lock.lock(); permission = true; lock.unlock()
@@ -862,7 +862,7 @@ final class RemoteSessionModelTests: MemoryStoreTestCase {
       try? IdentityStoreProvider.current.delete(service: peerService)
     }
     model.start(settings: SessionSettings(
-      role: .main, interfaceName: "auto", compression: .none,
+      interfaceName: "auto", compression: .none,
       maximumInFlight: 1, clipboardSharingEnabled: false))
     let mainQueueResponsive = expectation(description: "empty inventory keeps UI queue responsive")
     DispatchQueue.global().asyncAfter(deadline: .now() + 0.2) {
@@ -871,7 +871,8 @@ final class RemoteSessionModelTests: MemoryStoreTestCase {
     Thread.sleep(forTimeInterval: 1.2)
     wait(for: [mainQueueResponsive], timeout: 1)
     countLock.lock(); let calls = resolveCount; countLock.unlock()
-    XCTAssertEqual(calls, 1)
+    // Discovery, the listener and the beacon loop each resolve once, then wait.
+    XCTAssertEqual(calls, 3)
     let oldPeer = DiscoveredPeer(
       name: "Old", address: "169.254.2.1", interfaceName: "en7",
       key: Data(repeating: 1, count: 32), ready: true, proto: protocolVersion)
@@ -1057,22 +1058,22 @@ final class RemoteSessionModelTests: MemoryStoreTestCase {
     XCTAssertEqual(AppSettings(defaults: defaults).interfaceName, "bridge0")
   }
 
-  func testUpdateCompressionDoesNotChangeSecondarySettings() {
+  func testUpdateCompressionWhileIdleIsKeptForTheNextSession() {
     let model = RemoteSessionModel(
       screenPermissionCheck: { false }, inputPostingPermissionCheck: { false },
       interfaceResolver: { _ in [] }, interfaceCandidateResolver: { [] },
       allowsTestSessions: true)
-    model.start(settings: SessionSettings(role: .secondary, interfaceName: "auto",
+    model.start(settings: SessionSettings(interfaceName: "auto",
       compression: .none, maximumInFlight: 1, clipboardSharingEnabled: false,
       hevcBitrateMbps: 20))
     model.updateCompression(.hevc, bitRateMbps: 100, maximumInFlight: 3)
-    let applied = expectation(description: "main queue processes the role guard")
+    let applied = expectation(description: "main queue applies the update")
     DispatchQueue.main.async { applied.fulfill() }
     wait(for: [applied], timeout: 2)
-    XCTAssertEqual(model.settings.role, .secondary)
-    XCTAssertEqual(model.settings.compression, .none)
-    XCTAssertEqual(model.settings.hevcBitrateMbps, 20)
-    XCTAssertEqual(model.settings.maximumInFlight, 1)
+    XCTAssertNil(model.sessionRole)
+    XCTAssertEqual(model.settings.compression, .hevc)
+    XCTAssertEqual(model.settings.hevcBitrateMbps, 100)
+    XCTAssertEqual(model.settings.maximumInFlight, 3)
     model.stop()
   }
 
@@ -1088,10 +1089,6 @@ final class RemoteSessionModelTests: MemoryStoreTestCase {
     let subscriptions = appSettings.bind(to: model, refreshInterfaceOptions: false)
     let changesApplied = expectation(description: "published setting values apply synchronously")
     DispatchQueue.main.async {
-      appSettings.role = .secondary
-      XCTAssertEqual(model.settings.role, .secondary)
-      appSettings.role = .main
-      XCTAssertEqual(model.settings.role, .main)
       appSettings.compression = .hevc
       XCTAssertEqual(model.settings.compression, .hevc)
       appSettings.hevcBitrateMbps = 100
@@ -1152,7 +1149,7 @@ final class RemoteSessionModelTests: MemoryStoreTestCase {
 
     model.start(
       settings: SessionSettings(
-        role: .secondary, interfaceName: "lo0", compression: .none, maximumInFlight: 2,
+        interfaceName: "lo0", compression: .none, maximumInFlight: 2,
         clipboardSharingEnabled: true))
 
     let datagram = try XCTUnwrap(beaconListener.receiveDatagram(timeout: 5))

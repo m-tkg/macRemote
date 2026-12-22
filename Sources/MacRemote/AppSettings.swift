@@ -2,38 +2,28 @@ import Combine
 import Foundation
 import MacRemoteCore
 
+/// The role this Mac takes in one session: Main when it connects out, Secondary when another
+/// device connects to it.
 enum DeviceRole: String, CaseIterable, Identifiable {
   case main
   case secondary
 
   var id: String { rawValue }
-
-  var title: String {
-    switch self {
-    case .main: "Main"
-    case .secondary: "Secondary"
-    }
-  }
 }
 
 struct SessionSettings: Equatable {
-  var role: DeviceRole
   var interfaceName: String
   var compression: TileCompression
   var maximumInFlight: Int
   var clipboardSharingEnabled: Bool
   var audioSharingEnabled: Bool = true
   var hevcBitrateMbps: Int = 0
-  /// Secondary also listens on Wi-Fi and wired LAN for iPhone and iPad, and advertises over Bonjour.
+  /// Also listens on Wi-Fi and wired LAN for iPhone and iPad, and advertises over Bonjour.
   var mobileAccessEnabled: Bool = false
 }
 
 final class AppSettings: ObservableObject {
   private let defaults: UserDefaults
-
-  @Published var role: DeviceRole {
-    didSet { defaults.set(role.rawValue, forKey: "role") }
-  }
 
   @Published var interfaceName: String {
     didSet { defaults.set(interfaceName, forKey: "interfaceName") }
@@ -69,7 +59,6 @@ final class AppSettings: ObservableObject {
 
   var snapshot: SessionSettings {
     SessionSettings(
-      role: role,
       interfaceName: normalizedInterfaceName,
       compression: compression,
       maximumInFlight: min(3, max(1, maximumInFlight)),
@@ -81,14 +70,8 @@ final class AppSettings: ObservableObject {
 
   func bind(to model: RemoteSessionModel, refreshInterfaceOptions: Bool) -> Set<AnyCancellable> {
     var subscriptions = Set<AnyCancellable>()
-    subscriptions.insert($role.dropFirst().sink { [weak self, weak model] role in
-      guard let self, let model else { return }
-      var updated = self.snapshot
-      updated.role = role
-      model.restart(settings: updated)
-    })
     subscriptions.insert($mobileAccessEnabled.dropFirst().sink { [weak self, weak model] enabled in
-      guard let self, let model, self.role == .secondary else { return }
+      guard let self, let model else { return }
       var updated = self.snapshot
       updated.mobileAccessEnabled = enabled
       model.restart(settings: updated)
@@ -126,7 +109,6 @@ final class AppSettings: ObservableObject {
 
   init(defaults: UserDefaults = .standard) {
     self.defaults = defaults
-    role = DeviceRole(rawValue: defaults.string(forKey: "role") ?? "main") ?? .main
     let savedInterfaceName = defaults.string(forKey: "interfaceName")
     if !defaults.bool(forKey: "didMigrateBridge0ToAuto") {
       let migratedInterfaceName = savedInterfaceName == "bridge0"

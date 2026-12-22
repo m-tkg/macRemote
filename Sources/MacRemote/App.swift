@@ -213,7 +213,7 @@ struct MacRemoteApp: App {
       CommandGroup(after: .sidebar) {
         Button("フルスクリーン切替") { model.toggleFullScreen() }
           .keyboardShortcut("f", modifiers: [.control, .command])
-          .disabled(model.settings.role != .main)
+          .disabled(model.sessionRole == .secondary)
         Button(L10n.string(model.overlayVisible ? "状態表示を隠す" : "状態表示を表示")) {
           settings.showStatisticsOverlay.toggle()
         }
@@ -260,22 +260,19 @@ private struct MenuBarContents: View {
     Button("設定を開く") { appDelegate.showSettingsWindow { openWindow(id: "settings") } }
     Button(updateCoordinator.menuTitle) { updateCoordinator.checkForUpdates() }
       .disabled(updateCoordinator.isUpdating || updateCoordinator.isPresentingDialog)
-    if model.settings.role == .main {
-      if model.peers.isEmpty {
-        Text("接続先を検索中")
-      } else {
-        Menu("接続先") {
-          ForEach(model.peers) { peer in
-            Button(L10n.format("%@ — 接続", peer.name)) {
-              appDelegate.showMainWindow()
-              model.connect(to: peer)
-            }
-              .disabled(model.connected || model.connecting || model.isExploring
-                || !peer.ready || !peer.versionMatches)
+    if model.peers.isEmpty {
+      Text("接続先を検索中")
+    } else {
+      Menu("接続先") {
+        ForEach(model.peers) { peer in
+          Button(L10n.format(peer.busy ? "%@ — 接続中のため利用不可" : "%@ — 接続", peer.name)) {
+            appDelegate.showMainWindow()
+            model.connect(to: peer)
           }
+            .disabled(model.connected || model.connecting || model.isExploring || !peer.canConnect)
         }
-        .disabled(model.connected || model.connecting || model.isExploring)
       }
+      .disabled(model.connected || model.connecting || model.isExploring || model.sessionRole != nil)
     }
     if model.connected || model.connecting {
       Button("切断") { model.disconnect() }
@@ -458,31 +455,32 @@ private struct MainWindow: View {
   let appDelegate: MacRemoteAppDelegate
   @State private var isFullScreen = false
   @State private var hostWindow: NSWindow?
+  @Environment(\.openWindow) private var openWindow
 
   var body: some View {
     VStack(spacing: 0) {
-      if !isFullScreen && !model.connected {
-        SettingsPanel(settings: settings, model: model)
-        Divider()
-      }
       Group {
-        if model.settings.role == .main, model.connected {
+        if model.sessionRole == .main, model.connected {
           RemoteDisplay(model: model, isFullScreen: isFullScreen)
-        } else if model.settings.role == .main {
-          PeerList(model: model)
-        } else {
+        } else if model.sessionRole == .secondary {
           SecondaryStatus(model: model)
+        } else {
+          PeerList(model: model) {
+            appDelegate.showSettingsWindow { openWindow(id: "settings") }
+          }
         }
       }
       .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
     .onAppear {
+      // Exploration can pick an interface while the Settings window is closed.
+      model.onInterfaceSelection = { name in settings.interfaceName = name }
       // The delegate outlives this view; keep only a weak reference to the session.
       weak let session = model
       appDelegate.sessionCloseHandlers = (
         shouldConfirm: {
           guard let session else { return false }
-          return session.settings.role == .main && (session.connected || session.connecting)
+          return session.sessionRole == .main && (session.connected || session.connecting)
         },
         disconnect: { session?.disconnect() }
       )
@@ -616,14 +614,6 @@ private struct SettingsPanel: View {
             Text(message).font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
           }
         }
-        LabeledContent("役割") {
-          Picker("役割", selection: $settings.role) {
-            ForEach(DeviceRole.allCases) { role in Text(role.title).tag(role) }
-          }
-          .labelsHidden()
-          .pickerStyle(.segmented)
-          .frame(maxWidth: 300)
-        }
         LabeledContent("インターフェース") {
           HStack {
             Picker("インターフェース", selection: Binding(
@@ -651,10 +641,8 @@ private struct SettingsPanel: View {
           Text(message).font(.caption).foregroundStyle(.secondary)
         }
       }
-      Section("映像") {
-        if settings.role == .secondary {
-          LabeledContent(L10n.string("圧縮"), value: L10n.string("映像の設定: Main に従う"))
-        } else {
+      Section {
+        Group {
           Picker("圧縮", selection: $settings.compression) {
             Text("自動").tag(TileCompression.automatic)
             Text("none").tag(TileCompression.none)
@@ -671,15 +659,18 @@ private struct SettingsPanel: View {
           }
           Stepper(L10n.format("ACK上限: %lld", Int64(settings.maximumInFlight)), value: $settings.maximumInFlight, in: 1...3)
         }
+      } header: {
+        Text("映像")
+      } footer: {
+        Text("この Mac からほかの Mac に接続したときに使います。接続された側は、接続してきた Mac の設定に従います")
+          .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
       }
       Section("共有と許可") {
         Toggle("クリップボードを共有", isOn: $settings.clipboardSharingEnabled)
-        if settings.role == .main {
-          Toggle("音声を転送", isOn: $settings.audioSharingEnabled)
-        } else {
-          LabeledContent("音声を転送", value: L10n.string("Main の設定に従う"))
-        }
-        if settings.role == .secondary {
+        Toggle("音声を転送", isOn: $settings.audioSharingEnabled)
+      }
+      Section {
+        Group {
           VStack(alignment: .leading, spacing: 6) {
             Toggle("iPhone・iPad から Wi-Fi で接続できるようにする", isOn: $settings.mobileAccessEnabled)
               .disabled(model.connected || model.connecting)
@@ -709,6 +700,8 @@ private struct SettingsPanel: View {
               .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
           }
         }
+      } header: {
+        Text("ほかの機器から操作されるとき")
       }
     }
     .formStyle(.grouped)
@@ -726,19 +719,31 @@ private struct SettingsPanel: View {
 
 private struct PeerList: View {
   @ObservedObject var model: RemoteSessionModel
+  let openSettings: () -> Void
 
   var body: some View {
     VStack(alignment: .leading, spacing: 14) {
       HStack {
         Text("接続先").font(.title3.bold())
         Spacer()
-        Text(model.status).foregroundStyle(.secondary)
+        Button(action: openSettings) {
+          Label("設定を開く", systemImage: "gearshape")
+        }
+      }
+      Text(model.status).font(.caption).foregroundStyle(.secondary)
+      if let message = model.explorationMessage {
+        Text(message).font(.caption).foregroundStyle(.secondary)
+      }
+      if !model.acceptStatus.isEmpty {
+        Label(L10n.format("ほかの機器からの接続: %@", model.acceptStatus), systemImage: "arrow.down.left")
+          .font(.caption)
+          .foregroundStyle(.secondary)
       }
       if model.peers.isEmpty {
         ContentUnavailableView(
-          "Secondaryを検索中",
+          "接続先を検索中",
           systemImage: "display.2",
-          description: Text("同じネットワーク上でSecondaryを起動してください。"))
+          description: Text("接続したい Mac で MacRemote を起動してください。"))
       } else {
         List(model.peers) { peer in
           HStack {
@@ -746,7 +751,10 @@ private struct PeerList: View {
               Text("\(peer.name) — \(peer.interfaceName) \(model.interfaceKindTitle(for: peer.interfaceName) ?? "")")
                 .font(.headline)
               Text(
-                peer.versionMatches ? peer.address : L10n.format("%@ • バージョン不一致", peer.address)
+                !peer.versionMatches ? L10n.format("%@ • バージョン不一致", peer.address)
+                  : peer.busy ? L10n.format("%@ • ほかの機器と接続中", peer.address)
+                  : !peer.ready ? L10n.format("%@ • 相手の Mac で画面収録の許可が必要です", peer.address)
+                  : peer.address
               )
               .font(.caption)
               .foregroundStyle(.secondary)
@@ -755,7 +763,7 @@ private struct PeerList: View {
             Button("接続") {
               model.connect(to: peer)
             }
-            .disabled(model.connecting || model.isExploring || !peer.ready || !peer.versionMatches)
+            .disabled(model.connecting || model.isExploring || !peer.canConnect)
           }
           .padding(.vertical, 4)
         }
@@ -773,9 +781,14 @@ private struct SecondaryStatus: View {
       Image(systemName: "display")
         .font(.system(size: 48))
         .foregroundStyle(.secondary)
-      Text(model.connected ? L10n.format("接続中: %@", model.remoteName) : L10n.string("Secondary待機中"))
+      Text(model.connected
+        ? L10n.format("%@ から操作されています", model.remoteName)
+        : L10n.string("ほかの機器が接続しようとしています"))
         .font(.title2.bold())
       Text(model.status).foregroundStyle(.secondary)
+      if model.connected {
+        Button("切断") { model.disconnect() }
+      }
       if model.connected && model.overlayVisible {
         StatusOverlay(model: model)
       }
@@ -799,13 +812,12 @@ private struct RemoteDisplay: View {
       .aspectRatio(model.aspectRatio, contentMode: .fit)
       .frame(maxWidth: .infinity, maxHeight: .infinity)
       .background(.black)
-      if isFullScreen && model.settings.role == .main {
+      if isFullScreen {
         CornerHoverTracker(isHovering: $isAtTopLeftCorner)
           .frame(width: 140, height: 56)
           .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
       }
-      if model.settings.role == .main
-        && (!isFullScreen || isAtTopLeftCorner || isMenuTracking)
+      if !isFullScreen || isAtTopLeftCorner || isMenuTracking
       {
         displayMenu
           .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -892,7 +904,7 @@ private struct StatusOverlay: View {
       Text(model.remoteName.isEmpty ? L10n.string("相手を待っています") : model.remoteName)
       Text(String(format: "%.1f fps", model.framesPerSecond))
       Text(L10n.format("表示→ACK送信 中央値 %@ / p95 %@", model.latencyMedianText, model.latencyP95Text))
-      if model.settings.role == .main {
+      if model.sessionRole == .main {
         if let stream = model.receivedStream {
           Text(stream.compression == .hevc
             ? L10n.format("映像 HEVC（%lld Mbps）", Int64(model.settings.hevcBitrateMbps == 0 ? 50 : model.settings.hevcBitrateMbps))
