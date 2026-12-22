@@ -3112,6 +3112,108 @@
         }
       }
     },
+    "%@ はほかの機器と接続中です": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ is connected to another device"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ はほかの機器と接続中です"
+          }
+        }
+      }
+    },
+    "切断して接続": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Disconnect and Connect"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "切断して接続"
+          }
+        }
+      }
+    },
+    "切断して接続…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Disconnect and Connect…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "切断して接続…"
+          }
+        }
+      }
+    },
+    "%@ — 切断して接続…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ — Disconnect and Connect…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ — 切断して接続…"
+          }
+        }
+      }
+    },
+    "いまの接続を切断して、この Mac から接続します。ペアリング済みの機器だけが切断できます": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The current connection ends and this Mac connects instead. Only a paired device can do this."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "いまの接続を切断して、この Mac から接続します。ペアリング済みの機器だけが切断できます"
+          }
+        }
+      }
+    },
+    "ほかの機器が接続したため切断されました": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Disconnected because another device connected"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ほかの機器が接続したため切断されました"
+          }
+        }
+      }
+    },
     "iPhone・iPad から Wi-Fi で接続できるようにする": {
       "extractionState": "manual",
       "localizations": {

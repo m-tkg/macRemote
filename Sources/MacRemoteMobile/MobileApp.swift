@@ -110,6 +110,17 @@ struct ContentView: View {
     } message: {
       Text("接続先の Mac に表示されたコードと同じか確認してください。\n\n\(session.approvalSAS ?? "")")
     }
+    .alert(
+      "\(session.pendingTakeover?.name ?? "") はほかの機器と接続中です",
+      isPresented: Binding(
+        get: { session.pendingTakeover != nil },
+        set: { if !$0 { session.resolveTakeover(false) } })
+    ) {
+      Button("切断して接続", role: .destructive) { session.resolveTakeover(true) }
+      Button("キャンセル", role: .cancel) { session.resolveTakeover(false) }
+    } message: {
+      Text("いまの接続を切断して、この端末から接続します。ペアリング済みの端末だけが切断できます")
+    }
   }
 }
 
@@ -132,7 +143,7 @@ private struct PeerListView: View {
           }
           ForEach(session.peers) { peer in
             Button {
-              session.connect(to: peer)
+              session.requestConnection(to: peer)
             } label: {
               HStack {
                 Image(systemName: "desktopcomputer")
@@ -142,7 +153,7 @@ private struct PeerListView: View {
                     Text("macRemote のバージョンが合いません").font(.caption)
                       .foregroundStyle(.secondary)
                   } else if peer.record.busy {
-                    Text("ほかの機器と接続中です").font(.caption)
+                    Text("ほかの機器と接続中です。タップすると切断して接続できます").font(.caption)
                       .foregroundStyle(.secondary)
                   } else if !peer.record.ready {
                     Text("この Mac で画面収録の許可が必要です").font(.caption)
@@ -151,7 +162,7 @@ private struct PeerListView: View {
                 }
               }
             }
-            .disabled(!peer.canConnect)
+            .disabled(!peer.canConnect && !peer.canTakeOver)
           }
         } header: {
           Text("接続先")

@@ -17,6 +17,8 @@ struct MobilePeer: Identifiable, Equatable {
   var id: Data { record.key }
   var name: String { record.name }
   var canConnect: Bool { record.ready && record.versionMatches }
+  /// A Mac in another session can still be taken over after the user confirms.
+  var canTakeOver: Bool { record.busy && record.versionMatches }
 }
 
 /// The Main side of one session on iPhone or iPad: discovery, pairing, video, audio and input.
@@ -142,8 +144,27 @@ final class MobileSession: ObservableObject {
 
   // MARK: - Connecting
 
-  func connect(to peer: MobilePeer) {
-    guard case .idle = phase, peer.canConnect else { return }
+  /// A Mac in another session that the user tapped; the list asks before taking it over.
+  @Published var pendingTakeover: MobilePeer?
+
+  /// Connects, or asks first when that ends the Mac's current session.
+  func requestConnection(to peer: MobilePeer) {
+    if peer.canConnect {
+      connect(to: peer)
+    } else if peer.canTakeOver {
+      pendingTakeover = peer
+    }
+  }
+
+  func resolveTakeover(_ confirmed: Bool) {
+    guard let peer = pendingTakeover else { return }
+    pendingTakeover = nil
+    if confirmed { connect(to: peer, allowTakeover: true) }
+  }
+
+  func connect(to peer: MobilePeer, allowTakeover: Bool = false) {
+    let takeover = !peer.canConnect && allowTakeover && peer.canTakeOver
+    guard case .idle = phase, peer.canConnect || takeover else { return }
     let generation = state.withLock { state -> UInt64 in
       state.generation &+= 1
       return state.generation
@@ -168,7 +189,7 @@ final class MobileSession: ObservableObject {
     let audioEnabled = self.audioEnabled
     connectionQueue.async { [weak self] in
       self?.run(peer: peer, request: request, generation: generation,
-                videoSettings: videoSettings, audioEnabled: audioEnabled)
+                videoSettings: videoSettings, audioEnabled: audioEnabled, takeover: takeover)
     }
   }
 
@@ -212,7 +233,7 @@ final class MobileSession: ObservableObject {
 
   private func run(
     peer: MobilePeer, request: DisplayRequest, generation: UInt64,
-    videoSettings: InitialVideoSettings, audioEnabled: Bool
+    videoSettings: InitialVideoSettings, audioEnabled: Bool, takeover: Bool
   ) {
     var socket: SocketTransport?
     do {
@@ -247,6 +268,10 @@ final class MobileSession: ObservableObject {
       guard ready else {
         connected.close()
         return
+      }
+      if takeover {
+        // Asks the Mac to end its current session before this one starts.
+        try connection.send(.control, ControlMessage.takeover.encoded)
       }
       try connection.send(.control, ControlMessage.displayRequest(request).encoded)
       DispatchQueue.main.async { [weak self] in
@@ -395,7 +420,13 @@ final class MobileSession: ObservableObject {
     }
   }
 
+  /// The Mac ended this session because another device took it over.
+  private struct TakenOver: Error {}
+
   private static func message(for error: Error) -> String {
+    if error is TakenOver {
+      return "ほかの機器が接続したため切断されました"
+    }
     if (error as? RemoteError) == .peerRequestedDisconnect {
       return "Mac が接続を終了しました"
     }
@@ -522,7 +553,8 @@ final class MobileSession: ObservableObject {
               decision, over: connection, videoSettings: videoSettings,
               audioEnabled: isInitial ? audioEnabled : nil)
           }
-        case .bye:
+        case .bye(let reason):
+          if reason == ControlMessage.takeoverByeReason { throw TakenOver() }
           throw RemoteError.peerRequestedDisconnect
         default:
           throw RemoteError.invalidRecord

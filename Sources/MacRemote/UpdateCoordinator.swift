@@ -73,6 +73,7 @@ final class UpdateCoordinator {
 
   @ObservationIgnored private let updateService: UpdateService
   @ObservationIgnored private let isSessionActive: () -> Bool
+  @ObservationIgnored private let endSession: () -> Void
   @ObservationIgnored private let dialogHandler: DialogHandler
   @ObservationIgnored private let cleanup = UpdateCoordinatorCleanup()
   @ObservationIgnored private lazy var selfUpdater = SelfUpdater(appName: "MacRemote")
@@ -94,11 +95,13 @@ final class UpdateCoordinator {
     currentVersion: String = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString")
       as? String ?? "0.1.0",
     isSessionActive: @escaping () -> Bool = { false },
+    endSession: @escaping () -> Void = {},
     dialogHandler: DialogHandler? = nil
   ) {
     self.updateService = updateService
     self.currentVersion = currentVersion
     self.isSessionActive = isSessionActive
+    self.endSession = endSession
     self.dialogHandler = dialogHandler ?? { dialog in
       await Self.presentSystemDialog(dialog)
     }
@@ -231,6 +234,7 @@ final class UpdateCoordinator {
 
   private func performUpdate(to release: ReleaseInfo) async {
     isUpdating = true
+    await endSessionBeforeUpdate()
     do {
       try await selfUpdater.performUpdate(to: release)
     } catch {
@@ -238,6 +242,18 @@ final class UpdateCoordinator {
       await presentMessage(
         title: L10n.string("アップデートに失敗しました"),
         message: localizedUpdateError(error))
+    }
+  }
+
+  /// Ends a live session and waits for it to close, so the updater quits a Mac that is not
+  /// sending or receiving a screen.
+  func endSessionBeforeUpdate(timeout: Duration = .seconds(5)) async {
+    guard isSessionActive() else { return }
+    endSession()
+    let clock = ContinuousClock()
+    let deadline = clock.now + timeout
+    while isSessionActive(), clock.now < deadline {
+      try? await Task.sleep(for: .milliseconds(100))
     }
   }
 

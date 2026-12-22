@@ -21,6 +21,8 @@ struct DiscoveredPeer: Identifiable, Equatable {
   var busy = false
   var versionMatches: Bool { proto == protocolVersion }
   var canConnect: Bool { ready && !busy && versionMatches }
+  /// A peer in another session can still be taken over: its session ends and this one starts.
+  var canTakeOver: Bool { busy && versionMatches }
 
   var id: String { "\(key.base64EncodedString())-\(interfaceName)-\(address)" }
 }
@@ -49,7 +51,12 @@ private struct QueuedInputEvent {
 }
 
 private struct PeerRequestedDisconnect: LocalizedError {
-  var errorDescription: String? { L10n.string("相手が接続を閉じました") }
+  var reason = ""
+  var errorDescription: String? {
+    reason == ControlMessage.takeoverByeReason
+      ? L10n.string("ほかの機器が接続したため切断されました")
+      : L10n.string("相手が接続を閉じました")
+  }
 }
 
 private final class ConnectionHeartbeat {
@@ -990,6 +997,24 @@ final class RemoteSessionModel: ObservableObject {
     }
   }
 
+  /// A peer in another session that the user chose; the window asks before taking it over.
+  @Published var pendingTakeover: DiscoveredPeer?
+
+  /// Connects to the peer, or asks first when that ends the peer's current session.
+  func requestConnection(to peer: DiscoveredPeer) {
+    if peer.canConnect {
+      connect(to: peer)
+    } else if peer.canTakeOver {
+      pendingTakeover = peer
+    }
+  }
+
+  func resolveTakeover(_ confirmed: Bool) {
+    guard let peer = pendingTakeover else { return }
+    pendingTakeover = nil
+    if confirmed { connect(to: peer, allowTakeover: true) }
+  }
+
   /// Sends a registered key combination to the remote Mac as one press and release.
   func sendKeyShortcut(_ shortcut: KeyShortcut) {
     for event in shortcut.inputEvents(timestamp: DispatchTime.now().uptimeNanoseconds) {
@@ -1313,15 +1338,20 @@ final class RemoteSessionModel: ObservableObject {
     return .physical(name: name, pixelWidth: width, pixelHeight: height)
   }
 
-  func connect(to peer: DiscoveredPeer) {
+  /// Starts a session with the peer. When the peer is in another session, it is taken over
+  /// only with `allowTakeover`, after the user has confirmed.
+  func connect(to peer: DiscoveredPeer, allowTakeover: Bool = false) {
     guard Thread.isMainThread else {
-      DispatchQueue.main.async { [weak self] in self?.connect(to: peer) }
+      DispatchQueue.main.async { [weak self] in
+        self?.connect(to: peer, allowTakeover: allowTakeover)
+      }
       return
     }
     let (isKeychainReady, attemptGeneration) = stateLock.withLock { _ in
       (keychainReady, connectGeneration)
     }
-    guard isKeychainReady, !connecting, !connected, peer.canConnect else { return }
+    let takeover = !peer.canConnect && allowTakeover && peer.canTakeOver
+    guard isKeychainReady, !connecting, !connected, peer.canConnect || takeover else { return }
     if isExploring {
       finishExploration(selectedInterfaceName: peer.interfaceName, message: nil)
     }
@@ -1410,6 +1440,10 @@ final class RemoteSessionModel: ObservableObject {
           self.untrackSocket(connectedSocket)
           return
         }
+        if takeover {
+          // Asks the Secondary to end its current session before this one starts.
+          try result.0.send(.control, ControlMessage.takeover.encoded)
+        }
         try result.0.send(.control, ControlMessage.displayRequest(request).encoded)
         self.publishConnected(
           name: peer.name, run: run, socket: connectedSocket,
@@ -1431,9 +1465,9 @@ final class RemoteSessionModel: ObservableObject {
     }
   }
 
-  func disconnect() {
+  func disconnect(reason: String = "user") {
     guard Thread.isMainThread else {
-      DispatchQueue.main.async { [weak self] in self?.disconnect() }
+      DispatchQueue.main.async { [weak self] in self?.disconnect(reason: reason) }
       return
     }
     let closing: (SocketTransport?, RecordConnection?, [SocketTransport])? = stateLock.withLock { _ in
@@ -1452,7 +1486,7 @@ final class RemoteSessionModel: ObservableObject {
     cancelApproval()
     if let socket, let connection {
       sendQueue.async {
-        try? connection.send(.control, ControlMessage.bye("user").encoded)
+        try? connection.send(.control, ControlMessage.bye(reason).encoded)
         socket.close()
       }
       for activeSocket in sockets where activeSocket !== socket { activeSocket.close() }
@@ -1892,7 +1926,16 @@ final class RemoteSessionModel: ObservableObject {
             guard let socket = try listener.accept(timeout: 0.15) else { continue }
             let claimID = UUID()
             guard self.claimSecondaryConnection(claimID, run: run) else {
-              socket.close()
+              // Busy: a paired device may still ask to take the session over.
+              self.connectionQueue.async { [weak self] in
+                guard let self else {
+                  socket.close()
+                  return
+                }
+                self.handleTakeoverRequest(
+                  socket: socket, identity: identity, run: run, settings: settings,
+                  interfaceName: interfaceName)
+              }
               continue
             }
             guard self.trackSocket(socket, run: run) else {
@@ -1969,9 +2012,63 @@ final class RemoteSessionModel: ObservableObject {
     }
   }
 
+  /// Handles a connection that arrived while this Mac was in a session. Only a device that is
+  /// already paired, and that asks with `takeover` right after pairing, ends the current session
+  /// and takes its place; any other connection is closed.
+  private func handleTakeoverRequest(
+    socket: SocketTransport, identity: HandshakeIdentity, run: Int, settings: SessionSettings,
+    interfaceName: String
+  ) {
+    // Pairing and the request must finish quickly; a silent peer must not hold the socket.
+    let deadline = DispatchWorkItem { socket.close() }
+    DispatchQueue.global().asyncAfter(deadline: .now() + 10, execute: deadline)
+    do {
+      var peerKey: Data?
+      let name = socket.remoteAddress ?? "Main"
+      let result = try Pairing.authenticate(
+        socket: socket,
+        identity: identity,
+        role: "secondary",
+        approve: { _ in false },
+        peerNameForKey: { [weak self] key in self?.remotePeerName(for: key) ?? name },
+        service: peerService,
+        identityStore: identityStore,
+        onAuthenticatedPeerKey: { peerKey = $0 })
+      let (channel, payload) = try result.0.receive()
+      guard channel == .control, case .takeover = try ControlMessage.decode(payload) else {
+        throw RemoteError.invalidRecord
+      }
+      deadline.cancel()
+      videoLogger.info("takeover requested; ending the current session")
+      disconnect(reason: ControlMessage.takeoverByeReason)
+      let claimID = UUID()
+      let giveUp = ProcessInfo.processInfo.systemUptime + 5
+      while !claimSecondaryConnection(claimID, run: run) {
+        guard isRunActive(run), ProcessInfo.processInfo.systemUptime < giveUp else {
+          throw RemoteError.invalidRecord
+        }
+        usleep(50_000)
+      }
+      guard trackSocket(socket, run: run) else {
+        releaseSecondaryClaim(claimID)
+        socket.close()
+        return
+      }
+      handleSecondary(
+        socket: socket, identity: identity, run: run, settings: settings, claimID: claimID,
+        interfaceName: interfaceName, authenticated: (result.0, peerKey))
+    } catch {
+      deadline.cancel()
+      videoLogger.info(
+        "takeover refused error=\(error.localizedDescription, privacy: .public)")
+      socket.close()
+    }
+  }
+
   private func handleSecondary(
     socket: SocketTransport, identity: HandshakeIdentity, run: Int, settings: SessionSettings,
-    claimID: UUID, interfaceName: String
+    claimID: UUID, interfaceName: String,
+    authenticated: (connection: RecordConnection, peerKey: Data?)? = nil
   ) {
     var sender: ScreenCaptureSender?
     var authenticatedMainKey: Data?
@@ -2002,15 +2099,21 @@ final class RemoteSessionModel: ObservableObject {
     }
     do {
       let name = socket.remoteAddress ?? "Main"
-      let result = try Pairing.authenticate(
-        socket: socket,
-        identity: identity,
-        role: "secondary",
-        approve: { [weak self] sas in self?.requestApproval(sas, socket: socket) ?? false },
-        peerNameForKey: { [weak self] key in self?.remotePeerName(for: key) ?? name },
-        service: peerService,
-        identityStore: identityStore,
-        onAuthenticatedPeerKey: { authenticatedMainKey = $0 })
+      let connection: RecordConnection
+      if let authenticated {
+        connection = authenticated.connection
+        authenticatedMainKey = authenticated.peerKey
+      } else {
+        connection = try Pairing.authenticate(
+          socket: socket,
+          identity: identity,
+          role: "secondary",
+          approve: { [weak self] sas in self?.requestApproval(sas, socket: socket) ?? false },
+          peerNameForKey: { [weak self] key in self?.remotePeerName(for: key) ?? name },
+          service: peerService,
+          identityStore: identityStore,
+          onAuthenticatedPeerKey: { authenticatedMainKey = $0 }).0
+      }
       stateLock.withLock { _ in
         connectedMainKey = authenticatedMainKey
       }
@@ -2019,7 +2122,11 @@ final class RemoteSessionModel: ObservableObject {
         untrackSocket(socket)
         return
       }
-      let (requestChannel, requestPayload) = try result.0.receive()
+      var (requestChannel, requestPayload) = try connection.receive()
+      // A Main that saw this Mac busy asks to take over; the session has already ended.
+      if requestChannel == .control, case .takeover? = try? ControlMessage.decode(requestPayload) {
+        (requestChannel, requestPayload) = try connection.receive()
+      }
       guard requestChannel == .control,
         case .displayRequest(let request) = try ControlMessage.decode(requestPayload)
       else { throw RemoteError.invalidRecord }
@@ -2027,14 +2134,14 @@ final class RemoteSessionModel: ObservableObject {
       stateLock.withLock { _ in
         logicalMainDisplayID = initialList.displays.first(where: \.isMain)?.id
       }
-      try result.0.send(.control, ControlMessage.displayList(initialList).encoded)
+      try connection.send(.control, ControlMessage.displayList(initialList).encoded)
       let displayMonitor = DisplayReconfigurationMonitor(
-        connection: result.0, initialList: initialList,
+        connection: connection, initialList: initialList,
         isActive: { [weak self] in self?.isRunActive(run) ?? false },
         makeList: { [weak self] in try? self?.currentDisplayList() })
       displayMonitor.start()
       defer { displayMonitor.stop() }
-      let setup = try DisplayNegotiation.receiveSetup(over: result.0)
+      let setup = try DisplayNegotiation.receiveSetup(over: connection)
       var sessionSettings = settings
       sessionSettings.compression = setup.videoSettings.compression
       sessionSettings.hevcBitrateMbps = Int(setup.videoSettings.bitRateMbps)
@@ -2094,7 +2201,7 @@ final class RemoteSessionModel: ObservableObject {
         } catch {
           if let display = takeVirtualDisplay(run: run) { display.destroy() }
           selection = DisplaySelectionResolver.initial(from: initialList, previous: nil)
-          try result.0.send(
+          try connection.send(
             .control, ControlMessage.notice("仮想ディスプレイを作成できないためメイン画面に切り替えます").encoded)
         }
       }
@@ -2107,24 +2214,24 @@ final class RemoteSessionModel: ObservableObject {
           if case .physical(let fallbackID) = selection {
             requestedDisplay = content.displays.first(where: { $0.displayID == fallbackID })
           }
-          try result.0.send(.control, ControlMessage.notice("選択した画面が見つからないためメイン画面に切り替えました").encoded)
+          try connection.send(.control, ControlMessage.notice("選択した画面が見つからないためメイン画面に切り替えました").encoded)
         }
       }
       if !hasScreenPermission {
-        try result.0.send(.control, ControlMessage.notice("画面収録の許可が必要です").encoded)
+        try connection.send(.control, ControlMessage.notice("画面収録の許可が必要です").encoded)
       }
       if !hasInputPostingPermission {
-        try result.0.send(
+        try connection.send(
           .control, ControlMessage.notice("キーとマウスの操作の許可が必要です").encoded)
       }
       guard isRunActive(run) else { throw VirtualDisplayError.cancelled }
       configureInputReplayer(
         display: requestedDisplay, pixelSize: requestedPixelSize)
       let createdSender = makeSecondarySender(
-        connection: result.0, socket: socket, settings: sessionSettings, run: run,
+        connection: connection, socket: socket, settings: sessionSettings, run: run,
         requestedDisplay: requestedDisplay, requestedDisplayScale: UInt32(request.scale),
         requestedPixelSize: requestedPixelSize)
-      guard installConnection(result.0, socket: socket, sender: createdSender, run: run) else {
+      guard installConnection(connection, socket: socket, sender: createdSender, run: run) else {
         createdSender.stop()
         throw VirtualDisplayError.cancelled
       }
@@ -2143,10 +2250,10 @@ final class RemoteSessionModel: ObservableObject {
         maximumInFlight: sessionSettings.maximumInFlight)
       activeCaptureState = captureState
       if sessionSettings.audioSharingEnabled {
-        startSecondaryAudio(connection: result.0, run: run)
+        startSecondaryAudio(connection: connection, run: run)
       }
       preserveVirtualDisplay = receiveSecondary(
-        connection: result.0, socket: socket, captureState: captureState, request: request,
+        connection: connection, socket: socket, captureState: captureState, request: request,
         initialList: initialList, settings: sessionSettings, run: run)
     } catch {
       socket.close()
@@ -2415,8 +2522,8 @@ final class RemoteSessionModel: ObservableObject {
             } else {
               stopSecondaryAudio()
             }
-        case .bye:
-          throw PeerRequestedDisconnect()
+        case .bye(let reason):
+          throw PeerRequestedDisconnect(reason: reason)
         case .selectDisplay(let requested):
           scheduleSecondaryReconfiguration(
             requested, captureState: captureState, request: currentRequest,
@@ -2759,8 +2866,8 @@ final class RemoteSessionModel: ObservableObject {
               }
             }
             startClipboardPolling(connection: connection, run: run)
-          case .bye:
-            throw PeerRequestedDisconnect()
+          case .bye(let reason):
+            throw PeerRequestedDisconnect(reason: reason)
           default:
             throw RemoteError.invalidRecord
           }

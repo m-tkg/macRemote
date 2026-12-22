@@ -57,6 +57,11 @@ public enum ControlMessage: Equatable {
   case setCompression(TileCompression, bitRateMbps: UInt32, maximumInFlight: UInt8)
   case requestKeyframe
   case setAudioEnabled(Bool)
+  /// Sent by Main right after pairing to end the session the Secondary is already in.
+  case takeover
+
+  /// The `bye` reason sent to a peer whose session ends because another device took over.
+  public static let takeoverByeReason = "takeover"
 
   public static func notice(_ key: String, arguments: [String] = []) -> ControlMessage {
     .notice(NoticePayload(key: key, arguments: arguments))
@@ -149,6 +154,8 @@ public enum ControlMessage: Equatable {
       data = Data([19])
     case .setAudioEnabled(let enabled):
       data = Data([20, enabled ? 1 : 0])
+    case .takeover:
+      data = Data([21])
     }
     return data
   }
@@ -221,6 +228,8 @@ public enum ControlMessage: Equatable {
       return .requestKeyframe
     case 20 where bytes.count == 2 && bytes[1] <= 1:
       return .setAudioEnabled(bytes[1] == 1)
+    case 21 where bytes.count == 1:
+      return .takeover
     default:
       throw RemoteError.invalidRecord
     }

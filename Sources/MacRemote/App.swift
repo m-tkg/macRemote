@@ -157,7 +157,8 @@ struct MacRemoteApp: App {
     let model = RemoteSessionModel()
     _model = StateObject(wrappedValue: model)
     _updateCoordinator = State(initialValue: UpdateCoordinator(
-      isSessionActive: { model.connected || model.connecting }))
+      isSessionActive: { model.sessionRole != nil || model.connected || model.connecting },
+      endSession: { model.disconnect() }))
     settingsCancellables = settings.bind(to: model, refreshInterfaceOptions: !isTestHost)
     terminationObserver = NotificationCenter.default.addObserver(
       forName: NSApplication.willTerminateNotification, object: nil, queue: nil
@@ -192,6 +193,17 @@ struct MacRemoteApp: App {
               model.resolveApproval(approved)
             }
           }
+        }
+        .alert(
+          L10n.format("%@ はほかの機器と接続中です", model.pendingTakeover?.name ?? ""),
+          isPresented: Binding(
+            get: { model.pendingTakeover != nil },
+            set: { if !$0 { model.resolveTakeover(false) } })
+        ) {
+          Button("切断して接続", role: .destructive) { model.resolveTakeover(true) }
+          Button("キャンセル", role: .cancel) { model.resolveTakeover(false) }
+        } message: {
+          Text("いまの接続を切断して、この Mac から接続します。ペアリング済みの機器だけが切断できます")
         }
     }
     Window("設定", id: "settings") {
@@ -236,8 +248,10 @@ struct MacRemoteApp: App {
     model.overlayVisible = settings.showStatisticsOverlay
     model.onApprovalRequested = { appDelegate.showMainWindow() }
     weak let session = model
+    let updater = updateCoordinator
     appDelegate.isSessionActive = {
-      guard let session else { return false }
+      // The updater ends the session itself and must be able to quit without asking.
+      guard let session, !updater.isUpdating else { return false }
       return session.sessionRole != nil || session.connected || session.connecting
     }
     guard !IdentityStoreProvider.isTestHost, !didStart else { return }
@@ -270,11 +284,15 @@ private struct MenuBarContents: View {
     } else {
       Menu("接続先") {
         ForEach(model.peers) { peer in
-          Button(L10n.format(peer.busy ? "%@ — 接続中のため利用不可" : "%@ — 接続", peer.name)) {
+          Button(L10n.format(
+            peer.canConnect || !peer.canTakeOver ? "%@ — 接続" : "%@ — 切断して接続…", peer.name)
+          ) {
             appDelegate.showMainWindow()
-            model.connect(to: peer)
+            model.requestConnection(to: peer)
           }
-            .disabled(model.connected || model.connecting || model.isExploring || !peer.canConnect)
+            .disabled(
+              model.connected || model.connecting || model.isExploring
+                || !(peer.canConnect || peer.canTakeOver))
         }
       }
       .disabled(model.connected || model.connecting || model.isExploring || model.sessionRole != nil)
@@ -912,10 +930,11 @@ private struct PeerList: View {
               .foregroundStyle(.secondary)
             }
             Spacer()
-            Button("接続") {
-              model.connect(to: peer)
+            Button(L10n.string(peer.canConnect || !peer.canTakeOver ? "接続" : "切断して接続…")) {
+              model.requestConnection(to: peer)
             }
-            .disabled(model.connecting || model.isExploring || !peer.canConnect)
+            .disabled(
+              model.connecting || model.isExploring || !(peer.canConnect || peer.canTakeOver))
           }
           .padding(.vertical, 4)
         }
