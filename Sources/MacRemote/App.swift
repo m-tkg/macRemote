@@ -235,6 +235,11 @@ struct MacRemoteApp: App {
   private func startModelIfNeeded() {
     model.overlayVisible = settings.showStatisticsOverlay
     model.onApprovalRequested = { appDelegate.showMainWindow() }
+    weak let session = model
+    appDelegate.isSessionActive = {
+      guard let session else { return false }
+      return session.sessionRole != nil || session.connected || session.connecting
+    }
     guard !IdentityStoreProvider.isTestHost, !didStart else { return }
     didStart = true
     updateCoordinator.start()
@@ -363,6 +368,37 @@ final class MacRemoteAppDelegate: NSObject, NSApplicationDelegate {
   }
 
   func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+  /// Set at launch: whether quitting now would end a session in either role.
+  var isSessionActive: (() -> Bool)?
+  private var isAskingToQuit = false
+
+  func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+    // Logging out, restarting and shutting down are not interrupted.
+    guard isSessionActive?() == true, !Self.isSystemQuit() else { return .terminateNow }
+    guard !isAskingToQuit else { return .terminateCancel }
+    isAskingToQuit = true
+    DispatchQueue.main.async {
+      NSApp.activate()
+      let alert = NSAlert()
+      alert.alertStyle = .warning
+      alert.messageText = L10n.string("接続中のまま終了しますか？")
+      alert.informativeText = L10n.string("終了すると、ほかの機器との接続が切れます。")
+      alert.addButton(withTitle: L10n.string("終了"))
+      alert.addButton(withTitle: L10n.string("キャンセル"))
+      let quit = alert.runModal() == .alertFirstButtonReturn
+      self.isAskingToQuit = false
+      NSApp.reply(toApplicationShouldTerminate: quit)
+    }
+    return .terminateLater
+  }
+
+  /// A quit Apple Event carries a reason only when the system sends it for logout or shutdown.
+  private static func isSystemQuit() -> Bool {
+    let quitReasonKeyword: AEKeyword = 0x7768_793F  // 'why?'
+    return NSAppleEventManager.shared().currentAppleEvent?
+      .attributeDescriptor(forKeyword: quitReasonKeyword) != nil
+  }
 
   func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
     showMainWindow()

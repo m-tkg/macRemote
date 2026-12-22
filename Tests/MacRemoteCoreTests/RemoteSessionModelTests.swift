@@ -950,6 +950,30 @@ final class RemoteSessionModelTests: MemoryStoreTestCase {
     XCTAssertEqual(poster.events[10].type, .otherMouseUp)
   }
 
+  func testInputReplayerDropsRemoteCommandQWhileThisAppIsInFront() throws {
+    var ownAppInFront = true
+    let poster = RecordingCGEventPoster()
+    let replayer = InputReplayer(poster: poster, isOwnAppFrontmost: { ownAppInFront })
+    replayer.configure(displayID: CGMainDisplayID(), pixelWidth: 1000, pixelHeight: 500)
+    let command = InputReplayer.commandFlag
+    try replayer.replay(.key(timestamp: 1, code: 12, isDown: true, flags: command, isRepeat: false))
+    try replayer.replay(.key(timestamp: 2, code: 12, isDown: true, flags: command, isRepeat: true))
+    // The key-up still matches the dropped key-down after ⌘ is released first.
+    try replayer.replay(.key(timestamp: 3, code: 12, isDown: false, flags: 0, isRepeat: false))
+    XCTAssertTrue(poster.events.isEmpty)
+
+    // Q without ⌘ is typed normally.
+    try replayer.replay(.key(timestamp: 4, code: 12, isDown: true, flags: 0, isRepeat: false))
+    try replayer.replay(.key(timestamp: 5, code: 12, isDown: false, flags: 0, isRepeat: false))
+    XCTAssertEqual(poster.events.map(\.type), [.keyDown, .keyUp])
+
+    // Another app in front still receives ⌘Q.
+    ownAppInFront = false
+    try replayer.replay(.key(timestamp: 6, code: 12, isDown: true, flags: command, isRepeat: false))
+    try replayer.replay(.key(timestamp: 7, code: 12, isDown: false, flags: command, isRepeat: false))
+    XCTAssertEqual(poster.events.map(\.type), [.keyDown, .keyUp, .keyDown, .keyUp])
+  }
+
   func testVirtualDisplayRuntimeTypesMatchTheWrapper() {
     XCTAssertTrue(MRVirtualDisplayHandle.runtimeSupportsExpectedAPI())
   }

@@ -2874,6 +2874,40 @@
         }
       }
     },
+    "接続中のまま終了しますか？": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Quit while connected?"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "接続中のまま終了しますか？"
+          }
+        }
+      }
+    },
+    "終了すると、ほかの機器との接続が切れます。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Quitting ends the connection with the other device."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "終了すると、ほかの機器との接続が切れます。"
+          }
+        }
+      }
+    },
     "iPhone・iPad から Wi-Fi で接続できるようにする": {
       "extractionState": "manual",
       "localizations": {

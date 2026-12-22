@@ -20,8 +20,24 @@ final class InputReplayer {
   private var pixelWidth: UInt32 = 1
   private var pixelHeight: UInt32 = 1
   private var isActive = false
+  private let isOwnAppFrontmost: () -> Bool
+  /// Set while a dropped ⌘Q is held down, so its key-up is dropped as well.
+  private var suppressingQuitKey = false
 
-  init(poster: CGEventPosting = SystemCGEventPoster()) { self.poster = poster }
+  /// The virtual key code of Q.
+  static let quitKeyCode: UInt16 = 12
+  static let commandFlag: UInt64 = 0x0010_0000
+
+  init(
+    poster: CGEventPosting = SystemCGEventPoster(),
+    isOwnAppFrontmost: @escaping () -> Bool = {
+      NSWorkspace.shared.frontmostApplication?.processIdentifier
+        == ProcessInfo.processInfo.processIdentifier
+    }
+  ) {
+    self.poster = poster
+    self.isOwnAppFrontmost = isOwnAppFrontmost
+  }
 
   func configure(displayID: CGDirectDisplayID, pixelWidth: UInt32, pixelHeight: UInt32) {
     lock.withLock { _ in
@@ -56,9 +72,25 @@ final class InputReplayer {
       for event in Self.textEvents(text) { poster.post(event) }
       return
     }
+    if shouldDropLocked(input) { return }
     guard let event = makeEvent(input) else { return }
     poster.post(event)
     pressed.apply(input)
+  }
+
+  /// A remote ⌘Q would quit this app, and with it the session, when this app is in front.
+  /// Other apps still receive it.
+  private func shouldDropLocked(_ input: InputEvent) -> Bool {
+    guard case .key(_, let code, let isDown, let flags, _) = input, code == Self.quitKeyCode
+    else { return false }
+    if !isDown {
+      defer { suppressingQuitKey = false }
+      return suppressingQuitKey
+    }
+    if suppressingQuitKey { return true }
+    guard flags & Self.commandFlag != 0, isOwnAppFrontmost() else { return false }
+    suppressingQuitKey = true
+    return true
   }
 
   func releaseAll(timestamp: UInt64) {
@@ -66,6 +98,7 @@ final class InputReplayer {
   }
 
   private func releaseAllLocked(timestamp: UInt64) {
+    suppressingQuitKey = false
     for event in pressed.releaseAll(timestamp: timestamp) {
       if let cgEvent = makeEvent(event) { poster.post(cgEvent) }
     }
