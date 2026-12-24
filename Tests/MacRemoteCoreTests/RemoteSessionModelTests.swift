@@ -950,6 +950,20 @@ final class RemoteSessionModelTests: MemoryStoreTestCase {
     XCTAssertEqual(poster.events[10].type, .otherMouseUp)
   }
 
+  func testInputReplayerReportsDeltaWhenPushingAgainstTheBottomEdge() throws {
+    let poster = RecordingCGEventPoster()
+    let replayer = InputReplayer(poster: poster)
+    replayer.configure(displayID: CGMainDisplayID(), pixelWidth: 10000, pixelHeight: 10000)
+    for timestamp in 1...2 {
+      try replayer.replay(
+        .pointer(
+          timestamp: UInt64(timestamp), kind: .move, x: 5000, y: 9999, button: 0, clickCount: 0))
+    }
+    XCTAssertEqual(
+      poster.events.map { $0.getIntegerValueField(.mouseEventDeltaY) },
+      [0, Int64(PointerDeltaTracker.edgePush)])
+  }
+
   func testInputReplayerDropsRemoteCommandQWhileThisAppIsInFront() throws {
     var ownAppInFront = true
     let poster = RecordingCGEventPoster()

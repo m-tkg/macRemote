@@ -16,6 +16,7 @@ final class InputReplayer {
   /// Guards the state below. Methods ending in `Locked` expect it held; nothing re-enters it.
   private let lock = Mutex(())
   private var pressed = PressedInputState()
+  private var pointerDelta = PointerDeltaTracker()
   private var displayID: CGDirectDisplayID = CGMainDisplayID()
   private var pixelWidth: UInt32 = 1
   private var pixelHeight: UInt32 = 1
@@ -44,6 +45,7 @@ final class InputReplayer {
       self.displayID = displayID
       self.pixelWidth = max(1, pixelWidth)
       self.pixelHeight = max(1, pixelHeight)
+      pointerDelta.reset()
       isActive = true
     }
   }
@@ -171,6 +173,14 @@ final class InputReplayer {
       else { return nil }
       event.setIntegerValueField(.mouseEventClickState, value: Int64(clicks))
       event.setIntegerValueField(.mouseEventButtonNumber, value: Int64(button))
+      // Without a delta, macOS does not notice a push against the edge that reveals the Dock.
+      switch kind {
+      case .move, .leftDrag, .rightDrag, .otherDrag:
+        let delta = pointerDelta.move(to: point, in: bounds)
+        event.setIntegerValueField(.mouseEventDeltaX, value: delta.x)
+        event.setIntegerValueField(.mouseEventDeltaY, value: delta.y)
+      default: break
+      }
       event.flags = CGEventFlags(rawValue: pressed.modifierFlags)
       return event
     case .scroll(_, let deltaX, let deltaY, let precise, let phase, let momentum):

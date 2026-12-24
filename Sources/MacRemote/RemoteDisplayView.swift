@@ -194,7 +194,12 @@ final class SurfaceView: NSView {
     pointer(event, kind: .otherUp, button: button)
   }
 
-  override func mouseMoved(with event: NSEvent) { pointer(event, kind: .move, button: 0) }
+  override func mouseMoved(with event: NSEvent) {
+    // In full screen the black bars extend the screen edge, so a fast move into them still reaches
+    // the edge of the remote screen and its Dock.
+    let isFullScreen = window?.styleMask.contains(.fullScreen) == true
+    pointer(event, kind: .move, button: 0, clampToContent: isFullScreen)
+  }
   override func mouseDragged(with event: NSEvent) {
     pointer(event, kind: .leftDrag, button: 0, clampToContent: true)
   }

@@ -227,6 +227,29 @@ final class CoreTests: MemoryStoreTestCase {
     XCTAssertEqual(try scaleOne.globalPoint(pixelX: 9, pixelY: 10).0, 9)
   }
 
+  func testPointerDeltaTracksMovementAndPushesAgainstEdges() {
+    var tracker = PointerDeltaTracker()
+    let bounds = CGRect(x: -1000, y: 0, width: 1000, height: 500)
+    func move(_ x: Double, _ y: Double) -> [Int64] {
+      let delta = tracker.move(to: CGPoint(x: x, y: y), in: bounds)
+      return [delta.x, delta.y]
+    }
+    XCTAssertEqual(move(-500, 400), [0, 0])
+    XCTAssertEqual(move(-510, 499.5), [-10, 100])
+    // Staying at the bottom edge is a push downward, with or without a slight sideways drift.
+    XCTAssertEqual(move(-510, 499.5), [0, 10])
+    XCTAssertEqual(move(-508, 499.5), [2, 10])
+    // Sliding along the edge is not a push.
+    XCTAssertEqual(move(-400, 499.5), [108, 0])
+    // Away from the edges, no movement stays no movement.
+    XCTAssertEqual(move(-400, 250), [0, -250])
+    XCTAssertEqual(move(-400, 250), [0, 0])
+    XCTAssertEqual(move(-1000, 250), [-600, 0])
+    XCTAssertEqual(move(-1000, 250), [-10, 0])
+    tracker.reset()
+    XCTAssertEqual(move(-1000, 499.5), [0, 0])
+  }
+
   func testPressedInputReleaseAndPointerMoveCoalescing() throws {
     var pressed = PressedInputState()
     let key = InputEvent.key(timestamp: 1, code: 10, isDown: true, flags: 0, isRepeat: false)

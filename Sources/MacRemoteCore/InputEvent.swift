@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 /// Main-only shortcuts handled by the macRemote window.
@@ -281,6 +282,52 @@ public struct InputCoordinateMapper: Equatable {
   public func globalPoint(pixelX: UInt32, pixelY: UInt32) throws -> (Double, Double) {
     guard pixelX < pixelWidth, pixelY < pixelHeight else { throw RemoteError.invalidRecord }
     return (originX + Double(pixelX) / Double(scale), originY + Double(pixelY) / Double(scale))
+  }
+}
+
+/// Derives relative mouse movement from the absolute positions that Main sends.
+///
+/// macOS reveals a hidden Dock when the mouse keeps moving outward at the screen edge. The position
+/// no longer changes there, so a move that stays at an edge counts as a push against it.
+public struct PointerDeltaTracker: Equatable {
+  /// The movement reported for one push, in points.
+  public static let edgePush = 10.0
+  /// How close to the edge counts as touching it. Covers rounding when the video is scaled.
+  static let edgeTolerance = 2.0
+  /// Movement along the edge above this is a slide, not a push.
+  static let slideTolerance = 4.0
+
+  private var last: CGPoint?
+
+  public init() {}
+
+  public mutating func reset() { last = nil }
+
+  public mutating func move(to point: CGPoint, in bounds: CGRect) -> (x: Int64, y: Int64) {
+    defer { last = point }
+    guard let last else { return (0, 0) }
+    var deltaX = Double(point.x - last.x)
+    var deltaY = Double(point.y - last.y)
+    let isPushX = deltaX == 0 && abs(deltaY) <= Self.slideTolerance
+    let isPushY = deltaY == 0 && abs(deltaX) <= Self.slideTolerance
+    if isPushX {
+      deltaX = Self.push(Double(point.x), from: Double(bounds.minX), to: Double(bounds.maxX))
+    }
+    if isPushY {
+      deltaY = Self.push(Double(point.y), from: Double(bounds.minY), to: Double(bounds.maxY))
+    }
+    return (Self.wholePoints(deltaX), Self.wholePoints(deltaY))
+  }
+
+  private static func push(_ value: Double, from lower: Double, to upper: Double) -> Double {
+    if value >= upper - edgeTolerance { return edgePush }
+    if value < lower + edgeTolerance { return -edgePush }
+    return 0
+  }
+
+  /// Rounds away from zero so that a slow move is still reported as movement.
+  private static func wholePoints(_ value: Double) -> Int64 {
+    Int64(value.rounded(.awayFromZero))
   }
 }
 
