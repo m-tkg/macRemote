@@ -1246,6 +1246,30 @@ final class RemoteSessionModelTests: MemoryStoreTestCase {
     throw NSError(domain: "RemoteSessionModelTests", code: 2)
   }
 
+  func testSessionWindowHidesTheLocalDockInFullScreenAndKeepsOtherOptions() {
+    final class OriginalDelegate: NSObject, NSWindowDelegate {
+      func window(
+        _ window: NSWindow,
+        willUseFullScreenPresentationOptions proposedOptions: NSApplication.PresentationOptions
+      ) -> NSApplication.PresentationOptions { proposedOptions.union(.autoHideToolbar) }
+    }
+    let window = NSWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 100, height: 100),
+      styleMask: [.titled, .resizable], backing: .buffered, defer: true)
+    window.isReleasedWhenClosed = false
+    let original = OriginalDelegate()
+    let proposed: NSApplication.PresentationOptions = [.fullScreen, .autoHideDock, .autoHideMenuBar]
+    let wrapped = SessionWindowCloseGuard(
+      original: original, shouldConfirm: { false }, disconnect: {})
+    XCTAssertEqual(
+      wrapped.window(window, willUseFullScreenPresentationOptions: proposed),
+      [.fullScreen, .hideDock, .autoHideMenuBar, .autoHideToolbar])
+    let alone = SessionWindowCloseGuard(original: nil, shouldConfirm: { false }, disconnect: {})
+    XCTAssertEqual(
+      alone.window(window, willUseFullScreenPresentationOptions: proposed),
+      [.fullScreen, .hideDock, .autoHideMenuBar])
+  }
+
   func testSessionWindowCloseGuardAsksOnlyDuringSessionAndForwardsDelegateCalls() {
     final class OriginalDelegate: NSObject, NSWindowDelegate {
       var allowClose = true

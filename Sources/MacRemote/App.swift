@@ -314,7 +314,8 @@ private struct MenuBarContents: View {
   }
 }
 
-/// Sits in front of SwiftUI's window delegate to ask before a window closes a live session.
+/// Sits in front of SwiftUI's window delegate to ask before a window closes a live session, and to
+/// keep this Mac's Dock away in full screen.
 /// Every other delegate message goes to the original delegate unchanged.
 final class SessionWindowCloseGuard: NSObject, NSWindowDelegate {
   private weak var original: NSWindowDelegate?
@@ -337,6 +338,20 @@ final class SessionWindowCloseGuard: NSObject, NSWindowDelegate {
 
   override func forwardingTarget(for selector: Selector!) -> Any? {
     original?.responds(to: selector) == true ? original : nil
+  }
+
+  /// The local Dock would cover the remote one when the pointer pushes against the screen edge.
+  func window(
+    _ window: NSWindow,
+    willUseFullScreenPresentationOptions proposedOptions: NSApplication.PresentationOptions
+  ) -> NSApplication.PresentationOptions {
+    var options =
+      original?.window?(window, willUseFullScreenPresentationOptions: proposedOptions)
+      ?? proposedOptions
+    // AppKit rejects the two Dock options together.
+    options.remove(.autoHideDock)
+    options.insert(.hideDock)
+    return options
   }
 
   func windowShouldClose(_ sender: NSWindow) -> Bool {
